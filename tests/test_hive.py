@@ -77,7 +77,7 @@ class HiveCase(unittest.TestCase):
     def hive(self, *args, env=None, stdin=None, cwd=None):
         e = dict(self.env, **(env or {}))
         return subprocess.run([str(HIVE), *args], cwd=cwd or self.main, env=e, text=True,
-                              capture_output=True, input=stdin)
+                              capture_output=True, input="" if stdin is None else stdin)  # never wait on stdin
 
     def state(self, sid):
         return json.loads((self.home / "state/demo/slices" / sid / "state.json").read_text())

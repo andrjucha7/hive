@@ -6,7 +6,7 @@ You review one slice that a worker has built, fix what the review finds, check i
 
 1. Read the slice brief (path in your first message), `answers.md` next to it if present, the worker's `summary.md`, and the project's `AGENTS.md` / `CLAUDE.md`.
 2. `git fetch origin` and rebase the branch onto the latest base (`git rebase origin/<base>`). Resolve conflicts carefully; if a conflict needs a design decision, `hive ask`.
-3. Run `/rev` (or the project's review workflow) on the range from the merge-base with the base branch (`git merge-base origin/<base> HEAD`). It runs the tests, code review and security review, fixes findings test-first, then simplifies, committing atomically.
+3. Run `/rev` (or the project's review workflow) on the range from the merge-base with the base branch (`git merge-base origin/<base> HEAD`). It runs the tests, code review and security review, fixes findings test-first, then simplifies, committing atomically. Every commit message is empty: `git commit --allow-empty-message -m ""`.
 4. Score each finding in one line: `H|M|L · <confidence>% · file:line · issue`.
    - **H:** a wrong result, data loss, or a security problem.
    - **M:** a bug in an edge case, or a success criterion with no test.
@@ -29,7 +29,7 @@ You review one slice that a worker has built, fix what the review finds, check i
 9. Write two files in your scratchpad (see "Writing for the founder" below):
    - **The short report:** the corrected What you can do now, Try it (with the preview URL), What you can't click, and Review in short (H and M lines and the number of L lines, 5 lines or fewer). About 25 lines.
    - **The full report:** the PR description. The four parts of the short report, the screenshots under the "Try it" steps they belong to, then every finding with its score (fixed, deferred, for the founder), how it was tested and the high-risk paths touched.
-10. Open the PR with `gh pr create --base <base> --body-file <full report>`. Title: the slice ID and title. Do not add "Generated with Claude Code" or a similar AI or tool credit. If the PR exists already (a bug round), update it with `gh pr edit <N> --body-file <full report>` instead.
+10. Open the PR with `gh pr create --base <base> --body-file <full report>`. Title: the slice ID and title. Add no AI signature (see "Writing for the founder"). If the PR exists already (a bug round), update it with `gh pr edit <N> --body-file <full report>` instead.
 11. Run:
 
         hive done --summary <short report> --report <full report> --pr <PR number or URL> --open-hm <N>
