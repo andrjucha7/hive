@@ -372,7 +372,7 @@ def worker_settings(pr: Project) -> dict:
     deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
     return {
         "permissions": {"deny": deny},
-        "attribution": {"pr": ""},  # no "Generated with Claude Code" line in PR texts
+        "attribution": {"commit": "", "pr": ""},  # no AI signature in commits or PR texts
         "hooks": {
             "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}],
             "Stop": [{"hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": tt + 120}]}],
@@ -384,7 +384,7 @@ def queen_settings(pr: Project) -> dict:
     deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
     return {
         "permissions": {"deny": deny},
-        "attribution": {"pr": ""},
+        "attribution": {"commit": "", "pr": ""},
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}]},
     }
 
@@ -1432,16 +1432,22 @@ def check_gh_api(seg: str) -> str | None:
     return None
 
 
-AI_CREDIT = re.compile(r"🤖|generated\s+(with|by)\s+\[?(claude|codex|gemini|pi\b|cursor|copilot|an?\s+ai\b|ai\b)", re.I)
-GH_TEXT = re.compile(r"\bgh(-axi)?\s+(pr|issue)\s+(create|edit|comment|review)\b")
+_AI = r"\[?_?\*?(claude|codex|gemini|pi|cursor|copilot|chatgpt|gpt[-\w.]*|an?\s+ai|ai|llm|hive)\b"
+AI_CREDIT = re.compile(
+    r"🤖"
+    r"|(?<![a-z])(generated|edited|updated|written|authored|created|drafted|signed|posted|reviewed|made)\s+(with|by|using|via)\s+" + _AI +
+    r"|\bco-authored-by:\s*" + _AI +
+    r"|\bai[- ](generated|written|assisted)\b"
+    r"|noreply@anthropic\.com", re.I)
+GH_TEXT = re.compile(r"\bgh(-axi)?\s+(pr|issue)\s+(create|edit|comment|review)\b|\bgit\s+(-C\s+\S+\s+)?commit\b")
 
 
 def check_ai_credit(cmd: str, cwd: str) -> str | None:
-    """No "Generated with Claude Code" line, or a similar AI or tool credit, in a PR or issue text."""
+    """No AI signature ("Generated with Claude Code", "Co-Authored-By: Claude …") in a commit message or a PR or issue text."""
     if not GH_TEXT.search(cmd):
         return None
     texts = [cmd]
-    for m in re.finditer(r"(?:--body-file|-F)[\s=]+(\"[^\"]+\"|'[^']+'|\S+)", cmd):
+    for m in re.finditer(r"(?:--body-file|--file|-F)[\s=]+(\"[^\"]+\"|'[^']+'|\S+)", cmd):
         f = Path(os.path.expanduser(m.group(1).strip("\"'")))
         f = f if f.is_absolute() else Path(cwd) / f
         try:
@@ -1449,8 +1455,8 @@ def check_ai_credit(cmd: str, cwd: str) -> str | None:
         except OSError:
             pass
     if any(AI_CREDIT.search(t) for t in texts):
-        return ('remove the "Generated with Claude Code" line (or any similar AI or tool credit) '
-                "from the PR or issue text, then run the command again")
+        return ('remove the AI signature ("Generated with …", "Edited by …", "Co-Authored-By: <AI>", 🤖) '
+                "from the commit message or the PR or issue text, then run the command again")
     return None
 
 

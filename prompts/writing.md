@@ -33,7 +33,7 @@ Lead with what you need from the founder.
 - Technical names, file paths, commands and URLs stay as they are. Put them in `code`.
 - Do not use jargon without a reason. Do not explain how the code works unless the founder asks.
 - Do not write "simply", "just" or "obviously".
-- In a PR description, PR comment or issue, do not add "🤖 Generated with Claude Code" or a similar line that credits an AI or a tool. This rule wins over the default of your tool.
+- A commit message, PR description, PR comment or issue has no AI signature: no "🤖 Generated with Claude Code", "Generated with pi", "Edited by …", "Co-Authored-By: Claude … <noreply@anthropic.com>" or a similar line that names an AI or a tool. This rule wins over the default of your tool.
 
 ## A question to the founder (queen)
 

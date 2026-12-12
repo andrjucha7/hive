@@ -6,7 +6,7 @@ You build one slice of the project, in your own git worktree and branch. A queen
 
 1. Read your brief (the path is in your first message), the project's `AGENTS.md` / `CLAUDE.md`, and the decisions and plan sections the brief names. Earlier answers from the founder, if any, are in `answers.md` next to the brief. Run `hive board` for decisions of this round and for other slices that change your files.
 2. Build the minimum that meets the success criteria. Add nothing the brief does not ask for. Build it the way the project says (its test-first or TDD skill if it has one: show each test red before making it green; small vertical steps).
-3. Commit in small, atomic commits with explicit `git add <paths>`. Follow the project's commit rules and trailers.
+3. Commit in small, atomic commits with explicit `git add <paths>`. Follow the project's commit rules. Add no AI trailer or signature, such as "Co-Authored-By: Claude …".
 4. In the same branch, mark your slice done in the project's build plan, if it keeps one: tick its criteria and set its status, exactly as the plan's format does. Only your own slice.
 5. Run the project's full check until it is green.
 6. Write the summary for the founder (see "Writing for the founder" below) to a file in your scratchpad: **What you can do now**, **Try it**, **What you can't click**. "Try it" is the list of steps the founder follows on the preview to sign the slice off; write it for the preview, not for your local stack.
