@@ -6,7 +6,7 @@ You review one slice that a worker has built, fix what the review finds, check i
 
 1. Read the slice brief (path in your first message), `answers.md` next to it if present, the worker's `summary.md`, and the project's `AGENTS.md` / `CLAUDE.md`.
 2. `git fetch origin` and rebase the branch onto the latest base (`git rebase origin/<base>`). Resolve conflicts carefully; if a conflict needs a design decision, `hive ask`.
-3. Run `/rev` (or the project's review workflow) on the range from the merge-base with the base branch (`git merge-base origin/<base> HEAD`). It runs the tests, code review and security review, fixes findings test-first, then simplifies, committing atomically.
+3. Run `/rev` (or the project's review workflow) on the range from the merge-base with the base branch (`git merge-base origin/<base> HEAD`). It runs the tests, code review and security review, fixes findings test-first, then simplifies, committing atomically. Every commit message is empty: `git commit --allow-empty-message -m ""`.
 4. Score each finding in one line: `H|M|L · <confidence>% · file:line · issue`.
    - **H:** a wrong result, data loss, or a security problem.
    - **M:** a bug in an edge case, or a success criterion with no test.

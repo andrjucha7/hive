@@ -659,7 +659,8 @@ def cmd_revert(args: list[str]) -> None:
     git("fetch", "-q", "origin", base, cwd=pr.main)
     git("worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}", cwd=pr.main)
     try:
-        git("revert", "--no-edit", oid, cwd=wt)
+        git("revert", "--no-commit", oid, cwd=wt)
+        git("commit", "--allow-empty-message", "-m", "", cwd=wt)  # commit messages stay empty
         git("push", "-q", "-u", "origin", branch, cwd=wt)
         url = run(["gh", "pr", "create", "-R", pr.repo_slug(), "--base", base, "--head", branch,
                    "--title", f"Revert {sid}", "--body", f"Reverts #{st['pr']} ({sid})."], cwd=wt).stdout.strip()
@@ -1360,7 +1361,7 @@ def cmd_screens(args: list[str]) -> None:
             blob = git("hash-object", "-w", str(f.resolve()), cwd=pr.main)
             run(["git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{sid}/{f.name}"], cwd=pr.main, env=env)
         tree = run(["git", "write-tree"], cwd=pr.main, env=env).stdout.strip()
-        commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", f"hive screens: {sid}",
+        commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-F", os.devnull,
                      cwd=pr.main)
         res = run(["git", "push", "-q", "origin", f"{commit}:refs/heads/{branch}"], cwd=pr.main, check=False)
         if res.returncode == 0:
@@ -1460,6 +1461,38 @@ def check_ai_credit(cmd: str, cwd: str) -> str | None:
     return None
 
 
+EMPTY_COMMIT = 'git commit --allow-empty-message -m ""'
+
+
+def check_commit_msg(seg: str) -> str | None:
+    """Commits in hive sessions have an empty message. --amend --no-edit keeps the message as it is."""
+    m = re.search(r"\bgit\s+(?:-C\s+\S+\s+)?commit\b(.*)", seg)
+    if not m:
+        return None
+    try:
+        toks = shlex.split(m.group(1), posix=True)
+    except ValueError:
+        return f"commit with an empty message: {EMPTY_COMMIT}"
+    if "--no-edit" in toks and "--amend" in toks and not any(t in toks for t in ("-m", "-F", "--file", "-c", "-C")):
+        return None
+    msgs, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-m", "--message") and i + 1 < len(toks):
+            msgs.append(toks[i + 1]); i += 2; continue
+        if t.startswith("--message="):
+            msgs.append(t.split("=", 1)[1])
+        elif t.startswith("-m") and len(t) > 2:
+            msgs.append(t[2:])
+        elif t in ("-F", "--file", "-c", "-C", "--reuse-message", "--reedit-message", "--fixup", "--squash") or \
+                t.startswith(("--file=", "--reuse-message=", "--reedit-message=", "--fixup=", "--squash=")):
+            return f"commit messages stay empty: {EMPTY_COMMIT}"
+        i += 1
+    if "--allow-empty-message" in toks and msgs and all(not x.strip() for x in msgs):
+        return None
+    return f"commit messages stay empty: {EMPTY_COMMIT}"
+
+
 def check_push(seg: str, own: str | None) -> str | None:
     m = re.search(r"\bgit\s+((?:-C\s+\S+\s+)?)push\b(.*)", seg)
     if not m:
@@ -1545,7 +1578,7 @@ def hook_pretool() -> None:
     if os.environ.get("HIVE_ROLE") in ("worker", "guard") and re.search(r"\bhive\s+(merge|revert)\b", cmd):
         problems.append("only the queen merges or reverts a slice")
     for seg in split_segments(cmd):
-        for check in (check_gh_api(seg), check_push(seg, own)):
+        for check in (check_gh_api(seg), check_push(seg, own), check_commit_msg(seg)):
             if check:
                 problems.append(check)
     if problems:

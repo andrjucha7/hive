@@ -279,7 +279,18 @@ class AiCredit(HiveCase):
         (self.main / "msg.txt").write_text(f"Add the list\n\n{trailer}\n")
         self.assertEqual(self.pretool("git commit -F msg.txt", role="worker").returncode, 2)
         self.assertEqual(self.pretool("git -C . commit --file=msg.txt", role="worker").returncode, 2)
-        self.assertEqual(self.pretool('git commit -m "Add the list"', role="worker").returncode, 0)
+
+    def test_commit_messages_stay_empty(self):
+        ok = ['git commit --allow-empty-message -m ""', "git commit --allow-empty-message -m ''",
+              'git -C . commit --allow-empty-message -m ""', "git commit --amend --no-edit"]
+        bad = ['git commit -m "Add the list"', 'git commit --allow-empty-message -m "Add the list"',
+               "git commit", "git commit -F msg.txt", "git commit --amend -m x", "git commit -C HEAD~1"]
+        for c in ok:
+            self.assertEqual(self.pretool(c, role="worker").returncode, 0, c)
+        for c in bad:
+            r = self.pretool(c, role="worker")
+            self.assertEqual(r.returncode, 2, c)
+            self.assertIn("--allow-empty-message", r.stderr)
 
     def test_a_clean_pr_text_passes(self):
         (self.main / "report.md").write_text("## Try it\n1. Open the page.\n")
