@@ -1432,7 +1432,12 @@ def check_gh_api(seg: str) -> str | None:
     return None
 
 
-AI_CREDIT = re.compile(r"🤖|generated\s+(with|by)\s+\[?(claude|codex|gemini|pi\b|cursor|copilot|an?\s+ai\b|ai\b)", re.I)
+_AI = r"\[?_?\*?(claude|codex|gemini|pi|cursor|copilot|chatgpt|gpt[-\w.]*|an?\s+ai|ai|llm|hive)\b"
+AI_CREDIT = re.compile(
+    r"🤖"
+    r"|(?<![a-z])(generated|edited|updated|written|authored|created|drafted|signed|posted|reviewed|made)\s+(with|by|using|via)\s+" + _AI +
+    r"|\bco-authored-by:\s*" + _AI +
+    r"|\bai[- ](generated|written|assisted)\b", re.I)
 GH_TEXT = re.compile(r"\bgh(-axi)?\s+(pr|issue)\s+(create|edit|comment|review)\b")
 
 
@@ -1449,8 +1454,8 @@ def check_ai_credit(cmd: str, cwd: str) -> str | None:
         except OSError:
             pass
     if any(AI_CREDIT.search(t) for t in texts):
-        return ('remove the "Generated with Claude Code" line (or any similar AI or tool credit) '
-                "from the PR or issue text, then run the command again")
+        return ('remove the AI signature ("Generated with …", "Edited by …", "Co-Authored-By: <AI>", 🤖) '
+                "from the PR or issue text or comment, then run the command again")
     return None
 
 
