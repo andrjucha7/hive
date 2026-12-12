@@ -2,7 +2,7 @@
 
 Parallel coding agent sessions with a human in charge. A queen session plans with you, worker sessions build slices in parallel (test-first, each in its own git worktree), and a fresh guard session on another model reviews each one, checks it on a live preview with browser screenshots and opens its PR. You merge every slice that changes the UI, high-risk code or a product decision; the queen merges the rest after hive's checks.
 
-How many run at once is a setting: `cap` limits workers (default 3) and `guard_cap` limits guards (default 2). Set them in `.hive.toml`, or per machine (see [Settings on each machine](#settings-on-each-machine)). A spawn over the cap waits in the queue until a session finishes.
+How many run at once is a setting: `cap` limits workers (default 10) and `guard_cap` limits guards (default 2). Set them in `.hive.toml`, or per machine (see [Settings on each machine](#settings-on-each-machine)). A spawn over the cap waits in the queue until a session finishes.
 
 How a round flows, with the gates that hold it together: [docs/flow.md](docs/flow.md).
 

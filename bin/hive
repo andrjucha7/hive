@@ -32,7 +32,7 @@ PROMPTS = HIVE_ROOT / "prompts"
 EXIT_QUEUED = 75  # same meaning as firstmate: not now, try again later
 
 DEFAULTS = {
-    "project": {"base": "main", "branch_prefix": "hive/", "cap": 3, "guard_cap": 2},
+    "project": {"base": "main", "branch_prefix": "hive/", "cap": 10, "guard_cap": 2},
     "commands": {"setup": "", "test": "", "test_timeout": 3600, "stack_down": ""},
     "ports": {"env": "", "min": 20000, "max": 29900, "step": 100, "reserved": [], "probe_offsets": [0]},
     "quota": {"min_remaining": 15},

@@ -5,7 +5,7 @@
 name = "NAME"
 base = "main"            # branch slices start from and PRs target
 branch_prefix = "hive/"  # slice branches: hive/<slice>
-cap = 3                  # workers at once
+cap = 10                 # workers at once
 guard_cap = 2            # guards at once
 # model = "opus"         # leave unset to use your Claude default
 
