@@ -372,6 +372,7 @@ def worker_settings(pr: Project) -> dict:
     deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
     return {
         "permissions": {"deny": deny},
+        "attribution": {"pr": ""},  # no "Generated with Claude Code" line in PR texts
         "hooks": {
             "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}],
             "Stop": [{"hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": tt + 120}]}],
@@ -383,6 +384,7 @@ def queen_settings(pr: Project) -> dict:
     deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
     return {
         "permissions": {"deny": deny},
+        "attribution": {"pr": ""},
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}]},
     }
 
@@ -1430,6 +1432,28 @@ def check_gh_api(seg: str) -> str | None:
     return None
 
 
+AI_CREDIT = re.compile(r"🤖|generated\s+(with|by)\s+\[?(claude|codex|gemini|pi\b|cursor|copilot|an?\s+ai\b|ai\b)", re.I)
+GH_TEXT = re.compile(r"\bgh(-axi)?\s+(pr|issue)\s+(create|edit|comment|review)\b")
+
+
+def check_ai_credit(cmd: str, cwd: str) -> str | None:
+    """No "Generated with Claude Code" line, or a similar AI or tool credit, in a PR or issue text."""
+    if not GH_TEXT.search(cmd):
+        return None
+    texts = [cmd]
+    for m in re.finditer(r"(?:--body-file|-F)[\s=]+(\"[^\"]+\"|'[^']+'|\S+)", cmd):
+        f = Path(os.path.expanduser(m.group(1).strip("\"'")))
+        f = f if f.is_absolute() else Path(cwd) / f
+        try:
+            texts.append(f.read_text(errors="replace"))
+        except OSError:
+            pass
+    if any(AI_CREDIT.search(t) for t in texts):
+        return ('remove the "Generated with Claude Code" line (or any similar AI or tool credit) '
+                "from the PR or issue text, then run the command again")
+    return None
+
+
 def check_push(seg: str, own: str | None) -> str | None:
     m = re.search(r"\bgit\s+((?:-C\s+\S+\s+)?)push\b(.*)", seg)
     if not m:
@@ -1509,6 +1533,9 @@ def hook_pretool() -> None:
     for pat, why in GENERIC_NEVER + project_never:
         if why and re.search(pat, cmd):
             problems.append(why)
+    credit = check_ai_credit(cmd, data.get("cwd") or os.getcwd())
+    if credit:
+        problems.append(credit)
     if os.environ.get("HIVE_ROLE") in ("worker", "guard") and re.search(r"\bhive\s+(merge|revert)\b", cmd):
         problems.append("only the queen merges or reverts a slice")
     for seg in split_segments(cmd):

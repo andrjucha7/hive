@@ -49,9 +49,9 @@ One preview per open PR, on a fixed slot from `[[preview.slots]]` (name, URL, po
 
 ## Guard rails
 
-`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, `hive merge`/`hive revert` in workers and guards, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
+`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, `hive merge`/`hive revert` in workers and guards, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, a PR or issue text (also in its `--body-file`) with "Generated with Claude Code" or a similar AI or tool credit, plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
 
-hive writes the hooks into each worktree's local agent settings and excludes them from git.
+hive writes the hooks into each worktree's local agent settings and excludes them from git. Those settings, and the queen's, set `attribution.pr = ""`, so Claude Code adds no credit line to PR texts.
 
 ## Another agent for a role
 

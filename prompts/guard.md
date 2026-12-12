@@ -28,8 +28,8 @@ You review one slice that a worker has built, fix what the review finds, check i
 8. Push only this branch: `git push -u origin HEAD` (after a rebase, `git push --force-with-lease origin HEAD`).
 9. Write two files in your scratchpad (see "Writing for the founder" below):
    - **The short report:** the corrected What you can do now, Try it (with the preview URL), What you can't click, and Review in short (H and M lines and the number of L lines, 5 lines or fewer). About 25 lines.
-   - **The full report:** the PR description. The four parts of the short report, the screenshots under the "Try it" steps they belong to, then every finding with its score (fixed, deferred, for the founder), how it was tested, the high-risk paths touched, and the project's PR trailer.
-10. Open the PR with `gh pr create --base <base> --body-file <full report>`. Title: the slice ID and title. If the PR exists already (a bug round), update it with `gh pr edit <N> --body-file <full report>` instead.
+   - **The full report:** the PR description. The four parts of the short report, the screenshots under the "Try it" steps they belong to, then every finding with its score (fixed, deferred, for the founder), how it was tested and the high-risk paths touched.
+10. Open the PR with `gh pr create --base <base> --body-file <full report>`. Title: the slice ID and title. Do not add "Generated with Claude Code" or a similar AI or tool credit. If the PR exists already (a bug round), update it with `gh pr edit <N> --body-file <full report>` instead.
 11. Run:
 
         hive done --summary <short report> --report <full report> --pr <PR number or URL> --open-hm <N>
