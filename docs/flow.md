@@ -32,4 +32,4 @@ flowchart TD
 | Human sign-off | The queen's report before every full-lane merge | UI, high-risk or product changes that nobody tried on a preview |
 | Fast-lane checks | `hive merge` | A merge without a second-model review, with UI or high-risk files, red CI, open H/M findings or a conflict |
 | No overlap | `hive spawn --files` | Two open slices that change the same files |
-| Capacity | `cap` (workers, default 10), `guard_cap` (guards, default 2), lanes, dependencies, usage floor | Too many stacks at once, two schema changes in parallel, running out of agent usage mid-slice |
+| Capacity | `cap` (workers, default 10), `guard_cap` (guards, default 10), lanes, dependencies, usage floor | Too many stacks at once, two schema changes in parallel, running out of agent usage mid-slice |

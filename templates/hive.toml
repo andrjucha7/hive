@@ -6,7 +6,7 @@ name = "NAME"
 base = "main"            # branch slices start from and PRs target
 branch_prefix = "hive/"  # slice branches: hive/<slice>
 cap = 10                 # workers at once
-guard_cap = 2            # guards at once
+guard_cap = 10           # guards at once
 # model = "opus"         # leave unset to use your Claude default
 
 # The guard reviews in Pi on google-ai-ultra/gemini-4-neon (effort high). A Pi section
