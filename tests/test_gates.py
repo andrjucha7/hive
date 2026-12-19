@@ -96,6 +96,17 @@ class Gates(HiveCase):
         self.assertIn("changed while", r.stderr)
         self.assertEqual(self.remote_head(), "")
 
+    def test_a_timed_out_test_run_logs_text(self):
+        self.commit("feature.txt")
+        toml = self.main / ".hive.toml"
+        toml.write_text(toml.read_text().replace('test = "test ! -e RED"', 'test = "echo partial; sleep 5"')
+                        .replace("test_timeout = 60", "test_timeout = 1"))
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        log = (self.tmp / "hivehome/state/demo/slices/s1/test.log").read_text()
+        self.assertIn("timed out", log)
+        self.assertNotIn("b'", log)
+
     def test_done_records_the_commit_it_tested_and_pushed(self):
         self.commit("feature.txt")
         self.assertEqual(self.done("--summary", str(self.summary)).returncode, 0)

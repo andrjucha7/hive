@@ -529,8 +529,9 @@ def run_tests(pr: Project, sid: str, st: dict, wt: Path) -> tuple[int, str, int]
         res = run(pr.cfg["commands"]["test"], cwd=wt, check=False, env=slice_env(pr, st),
                   timeout=int(pr.cfg["commands"]["test_timeout"]))
         code, out = res.returncode, (res.stdout or "") + (res.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        code, out = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
+    except subprocess.TimeoutExpired as e:  # its output is bytes even with text=True
+        part = b"".join(x if isinstance(x, bytes) else (x or "").encode() for x in (e.stdout, e.stderr))
+        code, out = 124, part.decode(errors="replace") + "\n(timed out)"
     (pr.slice_dir(sid) / "test.log").write_text(out)
     return code, out, int(time.time() - t0)
 
@@ -1925,19 +1926,8 @@ def hook_stop() -> None:
     fp = fingerprint(wt)
     if st.get("green_fp") == fp:
         sys.exit(0)
-    env = dict(os.environ)
-    if st.get("port") and pr.cfg["ports"].get("env"):
-        env[pr.cfg["ports"]["env"]] = str(st["port"])
     log = sd / "test.log"
-    t0 = time.time()
-    try:
-        res = subprocess.run(["bash", "-c", test], cwd=wt, env=env, text=True, capture_output=True,
-                             timeout=int(pr.cfg["commands"]["test_timeout"]))
-        code, output = res.returncode, (res.stdout or "") + (res.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        code, output = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
-    log.write_text(output)
-    took = int(time.time() - t0)
+    code, output, took = run_tests(pr, sid, st, wt)
     st = pr.load(sid)
     if code == 0:
         st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
