@@ -221,14 +221,13 @@ class SliceFlow(HiveCase):
         rep = self.tmp / "rep.md"
         rep.write_text("Fixed: 2. Deferred: 1.")
         self.assertNotEqual(self.hive("done", env=env).returncode, 0)  # needs --report
-        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42", env=env)
+        r = self.hive("done", "--summary", str(rep), "--report", str(rep), env=env)
         self.assertNotEqual(r.returncode, 0)  # needs --open-hm
         self.assertIn("--open-hm", r.stderr)
-        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42",
-                      "--open-hm", "0", env=env)
+        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--open-hm", "0", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         st = self.state("s1")
-        self.assertEqual((st["status"], st["pr"], st["open_hm"]), ("pr-open", 42, 0))
+        self.assertEqual((st["status"], st["pr"], st["open_hm"]), ("pr-open", 9, 0))
 
     def test_spawn_queues_on_dependency_and_lane(self):
         brief = self.tmp / "brief.md"
@@ -298,10 +297,10 @@ class FounderReport(HiveCase):
         rep, summ = self.tmp / "rep.md", self.tmp / "sum.md"
         rep.write_text("FULL REVIEW BODY")
         summ.write_text("## Try it\n1. Open the page.\n")
-        r = self.hive("done", "--report", str(rep), "--pr", "7", env=self.env_for("guard"))
+        r = self.hive("done", "--report", str(rep), env=self.env_for("guard"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--summary", r.stderr)
-        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--pr", "7", "--open-hm", "1",
+        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--open-hm", "1",
                       env=self.env_for("guard"))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.hive("report", "s1").stdout

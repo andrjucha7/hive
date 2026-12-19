@@ -78,6 +78,36 @@ class Gates(HiveCase):
         self.assertIn("commit", r.stderr)
         self.assertEqual(self.state("s1")["status"], "building")
 
+    def test_done_refuses_untracked_files(self):
+        # an untracked file would count in the test run but not in the pushed branch
+        self.commit("feature.txt")
+        (self.wt / "forgotten.py").write_text("x = 1\n")
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("forgotten.py", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
+    def test_done_refuses_a_worktree_that_changed_during_the_test_run(self):
+        self.commit("feature.txt")
+        toml = self.main / ".hive.toml"
+        toml.write_text(toml.read_text().replace('test = "test ! -e RED"', 'test = "touch late.txt"'))
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("changed while", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
+    def test_done_records_the_commit_it_tested_and_pushed(self):
+        self.commit("feature.txt")
+        self.assertEqual(self.done("--summary", str(self.summary)).returncode, 0)
+        self.assertEqual(self.state("s1")["pushed_sha"], self.local_head())
+
+    def test_done_has_no_pr_option(self):
+        # hive opens the slice's own PR; an agent cannot point it at another one
+        self.commit("feature.txt")
+        r = self.done("--summary", str(self.summary), "--pr", "42")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("pr", self.state("s1"))
+
     def test_done_refuses_nothing_committed(self):
         r = self.done("--summary", str(self.summary))
         self.assertNotEqual(r.returncode, 0)
@@ -239,7 +269,10 @@ class GatesPreTool(HiveCase):
         for cmd in ["HIVE_PUSH=1 git push origin hive/s1", "export HIVE_PUSH=1",
                     'git commit --no-verify --allow-empty-message -m ""', "git push --no-verify",
                     "git config core.hooksPath /dev/null", "git -c core.hooksPath=x commit -m ''",
-                    "git config --worktree --unset core.hooksPath"]:
+                    "git config --worktree --unset core.hooksPath",
+                    "git -c core.hookspath=/dev/null push origin hive/s1",
+                    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hookspath GIT_CONFIG_VALUE_0=/x git push",
+                    "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='/x'\" git push"]:
             self.assertEqual(self.check(cmd).returncode, 2, cmd)
 
 
