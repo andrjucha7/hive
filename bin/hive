@@ -555,16 +555,18 @@ def install_git_hooks(pr: Project, sid: str, wt: Path) -> None:
     """Point this worktree (only) at hive's hooks: --worktree config needs extensions.worktreeConfig."""
     d = pr.slice_dir(sid) / "git-hooks"
     d.mkdir(exist_ok=True)
-    own = git("config", "--worktree", "core.hooksPath", cwd=wt, check=False) if \
-        git("config", "extensions.worktreeConfig", cwd=wt, check=False) == "true" else ""
-    if own:
+    if git("config", "extensions.worktreeConfig", cwd=wt, check=False) == "true":
+        # a respawn: drop our own setting so core.hooksPath below is the project's
         git("config", "--worktree", "--unset", "core.hooksPath", cwd=wt, check=False)
     orig = git("config", "core.hooksPath", cwd=wt, check=False)
-    orig = Path(wt, os.path.expanduser(orig)) if orig else \
-        Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)) / "hooks"
+    if orig:
+        orig = Path(wt, os.path.expanduser(orig))
+    else:
+        orig = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)) / "hooks"
     me = shlex.quote(str(Path(__file__).resolve()))
+    checks = {"commit-msg": f'{me} hook commit-msg "$1" || exit 1\n', "pre-push": PRE_PUSH}
     for name in GIT_HOOK_NAMES:
-        check = {"commit-msg": f'{me} hook commit-msg "$1" || exit 1\n', "pre-push": PRE_PUSH}.get(name, "")
+        check = checks.get(name, "")
         h = shlex.quote(str(orig / name))
         f = d / name
         f.write_text(f'#!/bin/sh\n{check}[ -x {h} ] && exec {h} "$@"\nexit 0\n')
@@ -573,15 +575,20 @@ def install_git_hooks(pr: Project, sid: str, wt: Path) -> None:
     git("config", "--worktree", "core.hooksPath", str(d), cwd=wt)
 
 
-def hook_commit_msg(path: str) -> None:
-    """git commit-msg hook: the message stays empty and carries no AI signature."""
-    text = Path(path).read_text(errors="replace") if path else ""
+def commit_msg_problem(text: str) -> str | None:
+    """Why a commit message breaks the rules (it stays empty, no AI signature), or None."""
     text = re.split(r"(?m)^# -+ >8 -+$", text)[0]  # git commit -v: the diff below the scissors
     body = "\n".join(l for l in text.splitlines() if not l.startswith("#")).strip()
     if AI_CREDIT.search(body) or re.search(r"(?im)^\s*(co-authored-by|generated\s+(with|by))\b", body):
-        die("remove the AI signature (Co-Authored-By, Generated with …); commit messages stay empty: " + EMPTY_COMMIT)
-    if body:
-        die("commit messages stay empty: " + EMPTY_COMMIT)
+        return "remove the AI signature (Co-Authored-By, Generated with …); commit messages stay empty: " + EMPTY_COMMIT
+    return "commit messages stay empty: " + EMPTY_COMMIT if body else None
+
+
+def hook_commit_msg(path: str) -> None:
+    """git commit-msg hook: early feedback; `hive done` checks every message again before it pushes."""
+    why = commit_msg_problem(Path(path).read_text(errors="replace") if path else "")
+    if why:
+        die(why)
 
 
 def gate(pr: Project, sid: str, st: dict) -> dict:
@@ -596,6 +603,10 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
     base = f"origin/{st.get('base', pr.base)}"
     if git("rev-list", "--count", f"{base}..HEAD", cwd=wt, check=False) in ("", "0"):
         die(f"nothing is committed on {st['branch']} beyond {base}; commit your work, then run `hive done` again")
+    for msg in git("log", "--format=%B%x00", f"{base}..HEAD", cwd=wt).split("\0"):
+        why = commit_msg_problem(msg)  # also commits made with --no-verify
+        if why:
+            die(f"{why}\nReword the commits since {base} with empty messages, then run `hive done` again")
     sha, fp = git("rev-parse", "HEAD", cwd=wt), fingerprint(wt)
     test = pr.cfg["commands"].get("test")
     if test and st.get("green_fp") == fp:
@@ -675,9 +686,9 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     if run(["git", "rebase", f"origin/{base}"], cwd=wt, check=False).returncode != 0:
         run(["git", "rebase", "--abort"], cwd=wt, check=False)
         return "conflict"
-    if git("rev-parse", "HEAD", cwd=wt) == before:
-        return "current"
     sha = git("rev-parse", "HEAD", cwd=wt)
+    if sha == before:
+        return "current"
     if pr.cfg["commands"].get("test") and run_tests(pr, sid, st, wt)[0] != 0:
         return "red"
     if hive_push(wt, f"{sha}:refs/heads/{st['branch']}").returncode != 0:

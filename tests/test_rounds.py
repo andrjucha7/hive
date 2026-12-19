@@ -14,7 +14,7 @@ GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 def commit(cwd, name, text, push_to):
     (cwd / name).write_text(text)
     sh(["git", "add", name], cwd)
-    sh(GIT + ["commit", "-qm", f"add {name}"], cwd)
+    sh(GIT + ["commit", "-q", "--allow-empty-message", "-m", ""], cwd)  # as in a slice worktree
     sh(["git", "push", "-q", "origin", push_to], cwd)
 
 
