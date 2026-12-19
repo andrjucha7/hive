@@ -78,6 +78,56 @@ class Gates(HiveCase):
         self.assertIn("commit", r.stderr)
         self.assertEqual(self.state("s1")["status"], "building")
 
+    def test_done_refuses_untracked_files(self):
+        # an untracked file would count in the test run but not in the pushed branch
+        self.commit("feature.txt")
+        (self.wt / "forgotten.py").write_text("x = 1\n")
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("forgotten.py", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
+    def test_done_refuses_a_worktree_that_changed_during_the_test_run(self):
+        self.commit("feature.txt")
+        toml = self.main / ".hive.toml"
+        toml.write_text(toml.read_text().replace('test = "test ! -e RED"', 'test = "touch late.txt"'))
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("changed while", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
+    def test_a_timed_out_test_run_logs_text(self):
+        self.commit("feature.txt")
+        toml = self.main / ".hive.toml"
+        toml.write_text(toml.read_text().replace('test = "test ! -e RED"', 'test = "echo partial; sleep 5"')
+                        .replace("test_timeout = 60", "test_timeout = 1"))
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        log = (self.tmp / "hivehome/state/demo/slices/s1/test.log").read_text()
+        self.assertIn("timed out", log)
+        self.assertNotIn("b'", log)
+
+    def test_done_refuses_a_commit_message_that_skipped_the_hook(self):
+        (self.wt / "feature.txt").write_text("x\n")
+        self.git("add", "feature.txt")
+        self.assertEqual(self.git("commit", "-q", "--no-verify", "-m", "sneaky").returncode, 0)
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commit messages stay empty", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
+    def test_done_records_the_commit_it_tested_and_pushed(self):
+        self.commit("feature.txt")
+        self.assertEqual(self.done("--summary", str(self.summary)).returncode, 0)
+        self.assertEqual(self.state("s1")["pushed_sha"], self.local_head())
+
+    def test_done_has_no_pr_option(self):
+        # hive opens the slice's own PR; an agent cannot point it at another one
+        self.commit("feature.txt")
+        r = self.done("--summary", str(self.summary), "--pr", "42")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("pr", self.state("s1"))
+
     def test_done_refuses_nothing_committed(self):
         r = self.done("--summary", str(self.summary))
         self.assertNotEqual(r.returncode, 0)
@@ -239,9 +289,15 @@ class GatesPreTool(HiveCase):
         for cmd in ["HIVE_PUSH=1 git push origin hive/s1", "export HIVE_PUSH=1",
                     'git commit --no-verify --allow-empty-message -m ""', "git push --no-verify",
                     "git config core.hooksPath /dev/null", "git -c core.hooksPath=x commit -m ''",
-                    "git config --worktree --unset core.hooksPath"]:
+                    "git config --worktree --unset core.hooksPath",
+                    "git -c core.hookspath=/dev/null push origin hive/s1",
+                    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hookspath GIT_CONFIG_VALUE_0=/x git push",
+                    "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='/x'\" git push"]:
             self.assertEqual(self.check(cmd).returncode, 2, cmd)
 
+
+    def test_reading_about_the_hooks_is_allowed(self):
+        self.assertEqual(self.check("grep -n HIVE_PUSH bin/hive").returncode, 0)
 
 if __name__ == "__main__":
     unittest.main()

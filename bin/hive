@@ -47,6 +47,7 @@ DEFAULTS = {
     "never": [],
     # Which coding agent runs a worker or guard: [agents.worker] / [agents.guard] with
     # cmd = "claude" | "pi", model, effort, and for pi: skills (dirs passed as --skill).
+    # needs_skills (any role, also [agents.queen]): skill names `hive doctor` checks are readable.
     "agents": {},
     # Older form of agents.<role>.effort: [effort] worker = "medium", guard = "high".
     "effort": {},
@@ -54,6 +55,7 @@ DEFAULTS = {
 
 AGENTS = ("claude", "pi")
 PI_EXTENSION = HIVE_ROOT / "pi" / "hive-guard.ts"
+CLAUDE_SKILLS = "~/.claude/skills"
 # The guard reviews on another model family than the worker. [agents.guard] cmd = "claude"
 # turns this off; a Pi section without model or effort takes them from here.
 DEFAULT_GUARD = {"cmd": "pi", "model": "google-ai-ultra/gemini-4-neon", "effort": "high"}
@@ -295,13 +297,13 @@ def prompt_file(pr: Project, role: str) -> Path:
 
 # ---------------------------------------------------------------- agents
 
-def role_cfg(pr: Project, role: str) -> dict:
+def role_cfg(cfg_all: dict, role: str) -> dict:
     """The [agents.<role>] settings. A guard runs in Pi unless its section says cmd = "claude";
     a Pi guard takes the keys it does not set (model, effort) from DEFAULT_GUARD."""
-    cfg = dict(pr.cfg["agents"].get(role) or {})
+    cfg = dict(cfg_all["agents"].get(role) or {})
     if role == "guard" and cfg.get("cmd", "pi") == "pi":
         default = dict(DEFAULT_GUARD)
-        if pr.cfg["effort"].get(role):
+        if cfg_all["effort"].get(role):
             default.pop("effort")  # the older [effort] section still sets it
         return {**default, **cfg}
     return cfg
@@ -311,7 +313,7 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     """The agent that runs `role`, and why Pi is not ready (None when it is).
     The caller decides: a guard waits for the founder (`--claude` runs it on Claude once);
     a worker falls back to Claude."""
-    cfg = role_cfg(pr, role)
+    cfg = role_cfg(pr.cfg, role)
     cmd = cfg.get("cmd", "claude")
     if cmd not in AGENTS:
         die(f"agents.{role}.cmd is {cmd!r}; use one of: {', '.join(AGENTS)}")
@@ -329,11 +331,18 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     return {**cfg, "cmd": cmd}, None
 
 
+def skill_dirs(agent: dict) -> list[Path]:
+    """Where the agent reads skills: claude its own folder; pi the [agents.<role>] skills
+    folders, passed as --skill, which default to that same folder."""
+    dirs = agent.get("skills", [CLAUDE_SKILLS]) if agent["cmd"] == "pi" else [CLAUDE_SKILLS]
+    return [Path(d).expanduser() for d in dirs]
+
+
 def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> list[str]:
     """The command line that starts the role's session in its worktree."""
     prompt = prompt_file(pr, role)
     # Read from the config, not `agent`: a Pi role that fell back to Claude keeps its effort.
-    effort = role_cfg(pr, role).get("effort") or pr.cfg["effort"].get(role)
+    effort = role_cfg(pr.cfg, role).get("effort") or pr.cfg["effort"].get(role)
     if agent["cmd"] == "pi":
         prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
         model = agent["model"]
@@ -341,8 +350,7 @@ def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> lis
             model += f":{effort}"  # Pi's thinking level rides on the model: provider/id:high
         argv = ["pi", "--append-system-prompt", str(prompt), "--name", f"{role}-{sid}",
                 "--extension", str(PI_EXTENSION), "--model", model]
-        for d in agent.get("skills", ["~/.claude/skills"]):
-            p = Path(d).expanduser()
+        for p in skill_dirs(agent):
             if p.exists():
                 argv += ["--skill", str(p)]
         return argv + [first.replace("with /rev", "with the rev skill (/skill:rev)")]
@@ -521,8 +529,9 @@ def run_tests(pr: Project, sid: str, st: dict, wt: Path) -> tuple[int, str, int]
         res = run(pr.cfg["commands"]["test"], cwd=wt, check=False, env=slice_env(pr, st),
                   timeout=int(pr.cfg["commands"]["test_timeout"]))
         code, out = res.returncode, (res.stdout or "") + (res.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        code, out = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
+    except subprocess.TimeoutExpired as e:  # its output is bytes even with text=True
+        part = b"".join(x if isinstance(x, bytes) else (x or "").encode() for x in (e.stdout, e.stderr))
+        code, out = 124, part.decode(errors="replace") + "\n(timed out)"
     (pr.slice_dir(sid) / "test.log").write_text(out)
     return code, out, int(time.time() - t0)
 
@@ -536,7 +545,8 @@ def hive_push(cwd: Path, refspec: str, lease: bool = True) -> subprocess.Complet
 # commit-msg and pre-push in every slice worktree; the other hooks hand over to the project's own
 GIT_HOOK_NAMES = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
                   "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
-                  "post-merge", "pre-push", "post-rewrite", "post-index-change"]
+                  "post-merge", "pre-push", "post-rewrite", "post-index-change", "reference-transaction",
+                  "push-to-checkout", "pre-auto-gc", "sendemail-validate"]
 PRE_PUSH = ('[ "$HIVE_PUSH" = 1 ] || { echo "hive: workers and guards do not push; commit, then '
             '\\`hive done\\` tests the branch and hive pushes it" >&2; exit 1; }\n')
 
@@ -545,16 +555,18 @@ def install_git_hooks(pr: Project, sid: str, wt: Path) -> None:
     """Point this worktree (only) at hive's hooks: --worktree config needs extensions.worktreeConfig."""
     d = pr.slice_dir(sid) / "git-hooks"
     d.mkdir(exist_ok=True)
-    own = git("config", "--worktree", "core.hooksPath", cwd=wt, check=False) if \
-        git("config", "extensions.worktreeConfig", cwd=wt, check=False) == "true" else ""
-    if own:
+    if git("config", "extensions.worktreeConfig", cwd=wt, check=False) == "true":
+        # a respawn: drop our own setting so core.hooksPath below is the project's
         git("config", "--worktree", "--unset", "core.hooksPath", cwd=wt, check=False)
     orig = git("config", "core.hooksPath", cwd=wt, check=False)
-    orig = Path(wt, os.path.expanduser(orig)) if orig else \
-        Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)) / "hooks"
+    if orig:
+        orig = Path(wt, os.path.expanduser(orig))
+    else:
+        orig = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)) / "hooks"
     me = shlex.quote(str(Path(__file__).resolve()))
+    checks = {"commit-msg": f'{me} hook commit-msg "$1" || exit 1\n', "pre-push": PRE_PUSH}
     for name in GIT_HOOK_NAMES:
-        check = {"commit-msg": f'{me} hook commit-msg "$1" || exit 1\n', "pre-push": PRE_PUSH}.get(name, "")
+        check = checks.get(name, "")
         h = shlex.quote(str(orig / name))
         f = d / name
         f.write_text(f'#!/bin/sh\n{check}[ -x {h} ] && exec {h} "$@"\nexit 0\n')
@@ -563,15 +575,20 @@ def install_git_hooks(pr: Project, sid: str, wt: Path) -> None:
     git("config", "--worktree", "core.hooksPath", str(d), cwd=wt)
 
 
-def hook_commit_msg(path: str) -> None:
-    """git commit-msg hook: the message stays empty and carries no AI signature."""
-    text = Path(path).read_text(errors="replace") if path else ""
+def commit_msg_problem(text: str) -> str | None:
+    """Why a commit message breaks the rules (it stays empty, no AI signature), or None."""
     text = re.split(r"(?m)^# -+ >8 -+$", text)[0]  # git commit -v: the diff below the scissors
     body = "\n".join(l for l in text.splitlines() if not l.startswith("#")).strip()
     if AI_CREDIT.search(body) or re.search(r"(?im)^\s*(co-authored-by|generated\s+(with|by))\b", body):
-        die("remove the AI signature (Co-Authored-By, Generated with …); commit messages stay empty: " + EMPTY_COMMIT)
-    if body:
-        die("commit messages stay empty: " + EMPTY_COMMIT)
+        return "remove the AI signature (Co-Authored-By, Generated with …); commit messages stay empty: " + EMPTY_COMMIT
+    return "commit messages stay empty: " + EMPTY_COMMIT if body else None
+
+
+def hook_commit_msg(path: str) -> None:
+    """git commit-msg hook: early feedback; `hive done` checks every message again before it pushes."""
+    why = commit_msg_problem(Path(path).read_text(errors="replace") if path else "")
+    if why:
+        die(why)
 
 
 def gate(pr: Project, sid: str, st: dict) -> dict:
@@ -579,13 +596,20 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
     wt = Path(st.get("worktree") or "/nonexistent")
     if not wt.exists():
         die(f"{sid} has no worktree ({st.get('worktree')}); hive pushes from the slice's worktree")
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
-        die("there are uncommitted changes: commit them (git add <paths>; " + EMPTY_COMMIT + "), then run `hive done` again")
+    dirty = git("status", "--porcelain", cwd=wt, check=False)
+    if dirty:  # untracked files too: the tests would see them, the pushed branch would not
+        die(f"there are uncommitted changes or untracked files:\n{dirty}\ncommit them (git add <paths>; "
+            f"{EMPTY_COMMIT}), add them to .gitignore or remove them, then run `hive done` again")
     base = f"origin/{st.get('base', pr.base)}"
     if git("rev-list", "--count", f"{base}..HEAD", cwd=wt, check=False) in ("", "0"):
         die(f"nothing is committed on {st['branch']} beyond {base}; commit your work, then run `hive done` again")
+    for msg in git("log", "--format=%B%x00", f"{base}..HEAD", cwd=wt).split("\0"):
+        why = commit_msg_problem(msg)  # also commits made with --no-verify
+        if why:
+            die(f"{why}\nReword the commits since {base} with empty messages, then run `hive done` again")
+    sha, fp = git("rev-parse", "HEAD", cwd=wt), fingerprint(wt)
     test = pr.cfg["commands"].get("test")
-    if test and st.get("green_fp") == fingerprint(wt):
+    if test and st.get("green_fp") == fp:
         print(f"`{test}` was green on exactly this state already")
     elif test:
         code, out, took = run_tests(pr, sid, st, wt)
@@ -596,17 +620,22 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
             tail = "\n".join(out.strip().splitlines()[-60:])
             die(f"`{test}` is red (exit {code}); {sid} is not done. Fix it, then run `hive done` again "
                 f"(`hive ask` if you are stuck). Full log: {pr.slice_dir(sid) / 'test.log'}\n\n{tail}")
-        st.update({"green_fp": fingerprint(wt), "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
+        if fingerprint(wt) != fp:
+            die("the worktree changed while the tests ran; commit what changed (or remove it), "
+                "then run `hive done` again")
+        st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
         pr.save(sid, st)
     else:
         print("note: the project has no [commands] test, so hive pushes without a test run")
-    res = hive_push(wt, f"HEAD:refs/heads/{st['branch']}")
+    res = hive_push(wt, f"{sha}:refs/heads/{st['branch']}")
     if res.returncode != 0:
         die(f"hive could not push {st['branch']}: {(res.stderr or res.stdout).strip()}")
+    st["pushed_sha"] = sha  # hive merge only merges this commit
+    pr.save(sid, st)
     return st
 
 
-def pr_text_ok(*files: str) -> None:
+def refuse_ai_signature(*files: str) -> None:
     for f in files:
         if AI_CREDIT.search(Path(f).read_text(errors="replace")):
             die(f'remove the AI signature ("Generated with …", "Co-Authored-By: <AI>", 🤖) from {f}, then run `hive done` again')
@@ -653,18 +682,23 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     run(["git", "fetch", "-q", "origin", base], cwd=wt, check=False)
     if run(["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"], cwd=wt, check=False).returncode == 0:
         return "current"
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
+    if git("status", "--porcelain", cwd=wt, check=False):
         return "dirty"
     before = git("rev-parse", "HEAD", cwd=wt)
     if run(["git", "rebase", f"origin/{base}"], cwd=wt, check=False).returncode != 0:
         run(["git", "rebase", "--abort"], cwd=wt, check=False)
         return "conflict"
-    if git("rev-parse", "HEAD", cwd=wt) == before:
+    sha = git("rev-parse", "HEAD", cwd=wt)
+    if sha == before:
         return "current"
     if pr.cfg["commands"].get("test") and run_tests(pr, sid, st, wt)[0] != 0:
         return "red"
-    res = hive_push(wt, f"HEAD:refs/heads/{st['branch']}")
-    return "clean" if res.returncode == 0 else "push-failed"
+    if hive_push(wt, f"{sha}:refs/heads/{st['branch']}").returncode != 0:
+        return "push-failed"
+    st = pr.load(sid)
+    st["pushed_sha"] = sha
+    pr.save(sid, st)
+    return "clean"
 
 
 REBASE_NOTE = {"conflict": "the rebase on main conflicts", "red": "the tests fail after the rebase on main",
@@ -741,6 +775,8 @@ def fast_lane_problems(pr: Project, st: dict, info: dict) -> list[str]:
         p.append("the PR is not open and ready")
     if info.get("mergeable") == "CONFLICTING":
         p.append("the PR has merge conflicts")
+    if not st.get("pushed_sha") or info.get("headRefOid") != st["pushed_sha"]:
+        p.append("the PR head is not the commit hive tested and pushed")
     files = [f["path"] for f in info.get("files", [])]
     for key, label in (("high_risk", "high-risk"), ("ui_paths", "UI")):
         hit = matches(files, pr.cfg["review"][key])
@@ -1190,8 +1226,10 @@ def cmd_answer(args: list[str]) -> None:
 
 
 def cmd_done(args: list[str]) -> None:
-    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False,
+    o, extra = parse_opts(args, {"summary": True, "report": True, "red": False,
                              "open-hm": True, "rebased": False, "title": True})
+    if extra:  # hive opens the slice's own PR, so there is no --pr to point it elsewhere
+        die(f"unknown argument(s) for hive done: {' '.join(extra)}")
     pr = Project.find()
     sid, st = current_slice(pr)
     sd = pr.slice_dir(sid)
@@ -1227,11 +1265,8 @@ def cmd_done(args: list[str]) -> None:
     for f in texts:
         if not Path(f).is_file():
             die(f"no such file: {f}")
-    pr_text_ok(*texts)
+    refuse_ai_signature(*texts)
     st = gate(pr, sid, st)
-    if "pr" in o:
-        m = re.search(r"(\d+)$", o["pr"].rstrip("/"))
-        st["pr"] = int(m.group(1)) if m else o["pr"]
     # the worker opens the PR with its summary; the guard puts the full report in its body
     st = open_or_update_pr(pr, sid, st, o["report"] if guard else o["summary"], edit=guard, title=o.get("title"))
     (sd / "summary.md").write_text(Path(o["summary"]).read_text())
@@ -1596,47 +1631,33 @@ def cmd_quota(args: list[str]) -> None:
 
 # ---------------------------------------------------------------- doctor
 
-ROLES = ("queen", "worker", "guard", "crosscheck")
-# Where each CLI reads skills (H-1: ~/.agents/skills is the shared home). Unknown CLIs use that too.
-SKILL_DIRS = {
-    "claude": ["~/.claude/skills"],
-    "codex": ["~/.agents/skills"],
-    "agy": ["~/.agents/skills", "~/.gemini/config/skills"],
-}
-
-
-def role_clis(cfg: dict) -> dict[str, tuple[str, list[str]]]:
-    """[roles] in .hive.toml: role -> CLI name (worker = "codex") or a table
-    (worker = { cli = "codex", skills = ["tdd"] }). Every role defaults to claude."""
-    out = {}
-    for role in ROLES:
-        v = (cfg.get("roles") or {}).get(role) or {}
-        if isinstance(v, str):
-            v = {"cli": v}
-        out[role] = (v.get("cli") or "claude", list(v.get("skills") or []))
+def role_agents(cfg: dict) -> dict[str, dict]:
+    """The agent each role is launched with: the queen always in claude (cmd_queen),
+    workers and guards as [agents.<role>] says (role_cfg), so the guard defaults to pi."""
+    out = {"queen": {**(cfg["agents"].get("queen") or {}), "cmd": "claude"}}
+    for role in ("worker", "guard"):
+        rc = role_cfg(cfg, role)
+        out[role] = {**rc, "cmd": rc.get("cmd", "claude")}
     return out
 
 
-def find_cli(name: str) -> str | None:
-    """The CLI's absolute path. hive starts CLIs without a shell, so shell aliases and
-    functions never count: only real files on PATH, ~/.local/bin and ~/.local/node/bin."""
-    dirs = os.environ.get("PATH", "").split(os.pathsep)
-    dirs += [str(Path(d).expanduser()) for d in ("~/.local/bin", "~/.local/node/bin")]
-    return shutil.which(name, path=os.pathsep.join(d for d in dirs if d))
+def probe(argv: list[str], timeout: int, last: bool = False, **kw) -> tuple[bool, str]:
+    """Run a check command: did it exit 0, and its first (or last) output line or why it could not run."""
+    try:
+        res = run(argv, check=False, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, type(e).__name__
+    lines = (res.stdout or res.stderr or "").strip().splitlines()
+    return res.returncode == 0, (lines[-1 if last else 0] if lines else "no output")
 
 
 def doctor_version() -> tuple[str, str]:
     """The install's git describe, and how far it is behind origin/main (skipped offline)."""
-    describe = git("describe", "--tags", "--always", "--dirty", cwd=HIVE_ROOT, check=False)
-    head = git("rev-parse", "--short", "HEAD", cwd=HIVE_ROOT, check=False)
-    if not head:
+    label = git("describe", "--tags", "--always", "--dirty", "--long", cwd=HIVE_ROOT, check=False)
+    if not label:
         return "warn", f"version: {HIVE_ROOT} is not a git checkout"
-    label = describe if head in describe else f"{describe} ({head})"
-    try:
-        fetched = run(["git", "fetch", "--quiet", "origin", "main"], cwd=HIVE_ROOT, check=False, timeout=20,
-                      env=dict(os.environ, GIT_TERMINAL_PROMPT="0")).returncode == 0
-    except subprocess.TimeoutExpired:
-        fetched = False
+    fetched, _ = probe(["git", "fetch", "--quiet", "origin", "main"], 20, cwd=HIVE_ROOT,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if not fetched:
         return "warn", f"version {label}: could not reach origin, drift not checked"
     behind = git("rev-list", "--count", "HEAD..origin/main", cwd=HIVE_ROOT, check=False) or "0"
@@ -1645,59 +1666,103 @@ def doctor_version() -> tuple[str, str]:
     return "ok", f"version {label}: up to date with origin/main"
 
 
+def doctor_project() -> tuple[Project | None, tuple[str, str] | None]:
+    """The project here, or None and the line that says why."""
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):  # die() text goes into the line instead
+            return Project.find(), None
+    except SystemExit:
+        why = err.getvalue().strip().removeprefix("hive: ") or "not found"
+        return None, ("warn", f"project: {why}; checking hive's default roles")
+    except tomllib.TOMLDecodeError as e:
+        return None, ("fail", f"project: .hive.toml does not parse ({e})")
+
+
+def doctor_clis(pr: Project | None, agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each CLI by absolute path on PATH, the way hive launches it (shell aliases never count),
+    with its version; for a pi role, whether its model is ready (agent_for)."""
+    checks = []
+    by_cli: dict[str, list[str]] = {}
+    for role, agent in agents.items():
+        by_cli.setdefault(agent["cmd"], []).append(role)
+    for cli, roles in by_cli.items():
+        path = shutil.which(cli)
+        if not path:
+            checks.append(("fail", f"cli {cli} ({', '.join(roles)}): not found on PATH (shell aliases don't count)"))
+            continue
+        ok, ver = probe([path, "--version"], 20)
+        checks.append(("ok" if ok else "warn", f"cli {cli} ({', '.join(roles)}): {path} {ver}"))
+    for role, agent in agents.items():
+        if agent["cmd"] == "pi" and pr and shutil.which("pi"):
+            _, not_ready = agent_for(pr, role)
+            if not_ready:
+                then = "waits for you" if role == "guard" else "falls back to claude"
+                checks.append(("warn", f"{role}: {not_ready}; the {role} {then}"))
+    return checks
+
+
+def doctor_skills(agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each skill in [agents.<role>] needs_skills has a readable SKILL.md where the role's agent looks."""
+    checks = []
+    for role, agent in agents.items():
+        dirs = skill_dirs(agent)
+        for name in agent.get("needs_skills") or []:
+            found = next((f for f in (d / name / "SKILL.md" for d in dirs)
+                          if f.is_file() and os.access(f, os.R_OK)), None)
+            where = found or f"no readable SKILL.md in {', '.join(str(d) for d in dirs)}"
+            checks.append(("ok" if found else "fail", f"skill {name} ({role}, {agent['cmd']}): {where}"))
+    return checks
+
+
+def test_program(cmd: str, cwd: Path) -> str | None:
+    """The program a test command starts (after VAR=value prefixes) when bash cannot find it
+    there as a file, builtin or program on PATH; None when it resolves or the command is too
+    shell-shaped to tell (subshells, quoting shlex cannot read)."""
+    try:
+        words = [w for w in shlex.split(cmd) if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)]
+    except ValueError:
+        return None
+    if not words or not re.fullmatch(r"[\w./+-]+", words[0]):
+        return None
+    ok, _ = probe(["bash", "-c", 'command -v -- "$1"', "_", words[0]], 10, cwd=cwd)
+    return None if ok else words[0]
+
+
 def doctor_checks() -> list[tuple[str, str]]:
     checks = [doctor_version()]
-    pr = None
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):  # the warn line below says it instead
-            pr = Project.find()
-    except SystemExit:
-        checks.append(("warn", "project: no .hive.toml here; roles default to claude"))
-    roles = role_clis(pr.cfg if pr else {})
-    by_cli: dict[str, list[str]] = {}
-    for role, (cli, _) in roles.items():
-        by_cli.setdefault(cli, []).append(role)
-    for cli, rs in by_cli.items():
-        path = find_cli(cli)
-        if not path:
-            checks.append(("fail", f"cli {cli} ({', '.join(rs)}): not found on PATH, ~/.local/bin "
-                                   "or ~/.local/node/bin (shell aliases don't count)"))
-            continue
-        try:
-            res = run([path, "--version"], check=False, timeout=20)
-            ver = ((res.stdout or res.stderr or "").strip().splitlines() or ["no version"])[0]
-            status = "ok" if res.returncode == 0 else "warn"
-        except (OSError, subprocess.TimeoutExpired) as e:
-            ver, status = f"--version failed ({type(e).__name__})", "warn"
-        checks.append((status, f"cli {cli} ({', '.join(rs)}): {path} {ver}"))
-    for role, (cli, skills) in roles.items():
-        dirs = [Path(d).expanduser() for d in SKILL_DIRS.get(cli, ["~/.agents/skills"])]
-        for name in skills:
-            found = next((d / name / "SKILL.md" for d in dirs
-                          if (d / name / "SKILL.md").is_file() and os.access(d / name / "SKILL.md", os.R_OK)), None)
-            if found:
-                checks.append(("ok", f"skill {name} ({role}, {cli}): {found}"))
-            else:
-                checks.append(("fail", f"skill {name} ({role}, {cli}): no readable SKILL.md in "
-                                       f"{', '.join(str(d) for d in dirs)}"))
-    try:
-        res = run(["gh", "auth", "status"], check=False, timeout=30)
-        gh_ok, why = res.returncode == 0, (res.stderr or res.stdout or "").strip().splitlines()[-1:]
-    except (OSError, subprocess.TimeoutExpired) as e:
-        gh_ok, why = False, [type(e).__name__]
+    pr, why = doctor_project()
+    if why:
+        checks.append(why)
+    agents = role_agents(pr.cfg if pr else DEFAULTS)
+    for role, agent in agents.items():
+        if agent["cmd"] not in AGENTS:
+            checks.append(("fail", f"agents.{role}.cmd is {agent['cmd']!r}; use one of: {', '.join(AGENTS)}"))
+    agents = {r: a for r, a in agents.items() if a["cmd"] in AGENTS}
+    checks += doctor_clis(pr, agents) + doctor_skills(agents)
+    gh_ok, gh_why = probe(["gh", "auth", "status"], 30, last=True)
     checks.append(("ok", "gh auth: signed in") if gh_ok else
-                  ("fail", f"gh auth: not signed in ({why[0] if why else 'no output'}); run gh auth login"))
+                  ("fail", f"gh auth: not signed in ({gh_why}); run gh auth login"))
     if pr:
         test = pr.cfg["commands"].get("test")
-        checks.append(("ok", f"test command: {test}") if test else
-                      ("fail", "test command: [commands] test is empty in .hive.toml"))
+        if not test:
+            checks.append(("fail", "test command: [commands] test is empty in .hive.toml"))
+        elif missing := test_program(test, pr.main):
+            checks.append(("fail", f"test command: {test} ({missing} not found)"))
+        else:
+            checks.append(("ok", f"test command: {test}"))
     return checks
+
+
+COLOURS = {"ok": "32", "warn": "33", "fail": "31"}
 
 
 def cmd_doctor(args: list[str]) -> None:
     checks = doctor_checks()
+    tty = sys.stdout.isatty()
     for status, text in checks:
-        print(f"{status:<4} {text}")
+        word = f"\033[{COLOURS[status]}m{status:<4}\033[0m" if tty else f"{status:<4}"
+        print(f"{word} {text}")
     sys.exit(1 if any(s == "fail" for s, _ in checks) else 0)
 
 
@@ -1716,9 +1781,9 @@ GENERIC_NEVER = [
     (r"\bprettier\b", "no prettier"),
     (r"\bgit\s+(reset\s+--hard\s+origin/main|checkout\s+main\b|switch\s+main\b)", "stay on your own branch"),
     (r"\bgit\s+merge(\s|$)", "rebase onto origin/main instead of merging; merging to main is the founder's job"),
-    (r"\bHIVE_PUSH\b", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
+    (r"\bHIVE_PUSH\s*=", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
     (r"--no-verify\b|\bgit\s+(-C\s+\S+\s+)?commit\b[^\n;&|]*\s-n\b", "the git hooks stay on (no --no-verify)"),
-    (r"\bcore\.hooksPath\b", "the git hooks stay as hive installed them"),
+    (r"(?i)\bcore\.hookspath\b|\bGIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)", "the git hooks stay as hive installed them"),
 ]
 
 
@@ -1920,19 +1985,8 @@ def hook_stop() -> None:
     fp = fingerprint(wt)
     if st.get("green_fp") == fp:
         sys.exit(0)
-    env = dict(os.environ)
-    if st.get("port") and pr.cfg["ports"].get("env"):
-        env[pr.cfg["ports"]["env"]] = str(st["port"])
     log = sd / "test.log"
-    t0 = time.time()
-    try:
-        res = subprocess.run(["bash", "-c", test], cwd=wt, env=env, text=True, capture_output=True,
-                             timeout=int(pr.cfg["commands"]["test_timeout"]))
-        code, output = res.returncode, (res.stdout or "") + (res.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        code, output = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
-    log.write_text(output)
-    took = int(time.time() - t0)
+    code, output, took = run_tests(pr, sid, st, wt)
     st = pr.load(sid)
     if code == 0:
         st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
@@ -1973,7 +2027,7 @@ HELP = """hive: queen + workers + guard on Herdr
   hive board [--all]         the board lines for this slice (decisions, overlapping files)
   hive board decision|touches|blocked "<text>" [--slice S] [--files a,b]   post a line
   hive board clear           queen: empty the board at the end of a round
-  hive done --summary F      worker: tests, pushes the branch, opens the PR (or --red: gave up)
+  hive done --summary F [--title T]   worker: tests, pushes the branch, opens the PR (or --red: gave up)
   hive done --summary F --report F --open-hm N   guard: tests, pushes, puts the report in the PR body
   hive done --rebased        guard: fixed a rebase after another slice merged (tests, pushes)
   hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks

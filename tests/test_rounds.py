@@ -14,7 +14,7 @@ GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 def commit(cwd, name, text, push_to):
     (cwd / name).write_text(text)
     sh(["git", "add", name], cwd)
-    sh(GIT + ["commit", "-qm", f"add {name}"], cwd)
+    sh(GIT + ["commit", "-q", "--allow-empty-message", "-m", ""], cwd)  # as in a slice worktree
     sh(["git", "push", "-q", "origin", push_to], cwd)
 
 
@@ -107,7 +107,7 @@ class Board(HiveCase):
 class FastLane(HiveCase):
     TOML = HiveCase.TOML.replace('high_risk = ["db/*"]', 'high_risk = ["db/*"]\nui_paths = ["ui/*"]')
     OK = {"slice": "s1", "status": "pr-open", "pr": 7, "fast": True, "open_hm": 0,
-          "reviewed_by": "pi:google-ai-ultra/gemini-4-neon", "branch": "hive/s1", "base": "main"}
+          "reviewed_by": "pi:google-ai-ultra/gemini-4-neon", "branch": "hive/s1", "base": "main", "pushed_sha": "abc123"}
 
     def setUp(self):
         super().setUp()
@@ -157,6 +157,7 @@ class FastLane(HiveCase):
             ({}, {"open_hm": 2}, "2 open H/M findings"),
             ({}, {"fast": False}, "not on the fast lane"),
             ({"mergeable": "CONFLICTING"}, {}, "merge conflicts"),
+            ({}, {"pushed_sha": "def456"}, "not the commit hive tested"),
         ]
         for view, state, why in cases:
             with self.subTest(why=why):
@@ -394,7 +395,7 @@ class MergeOrder(HiveCase):
             "mergeable": "MERGEABLE", "headRefOid": head, "files": [{"path": f"{sid}.txt"}],
             "statusCheckRollup": list(checks), "additions": 1, "deletions": 0, "changedFiles": 1}))
         self.put(sid, **{**self.state(sid), "fast": True, "open_hm": 0, "reviewed_by": "pi:x",
-                         "last_test": "pass"})
+                         "last_test": "pass", "pushed_sha": head})  # hive done pushed this head
 
     def test_merge_rebases_a_pr_that_is_behind_main_first(self):
         commit(self.main, "other.txt", "from s1\n", "main")
@@ -415,6 +416,9 @@ class MergeOrder(HiveCase):
         self.assertIn("other.txt", self.remote_files("hive/b"))
         self.assertNotIn("pr merge", self.gh_log.read_text())
         self.assertEqual(self.state("b")["status"], "pr-open")
+        # the next `hive merge` accepts the rebased head: hive recorded it as the commit it pushed
+        new = sh(["git", "rev-parse", "hive/b"], self.origin).stdout.strip()
+        self.assertEqual(self.state("b")["pushed_sha"], new)
 
     def test_merge_of_a_pr_that_conflicts_with_main_starts_its_guard(self):
         commit(self.main, "b.txt", "main wrote this\n", "main")
