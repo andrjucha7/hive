@@ -6,11 +6,11 @@ You build one slice of the project, in your own git worktree and branch. A queen
 
 1. Read your brief (the path is in your first message), the project's `AGENTS.md` / `CLAUDE.md`, and the decisions and plan sections the brief names. Earlier answers from the founder, if any, are in `answers.md` next to the brief. Run `hive board` for decisions of this round and for other slices that change your files.
 2. Build the minimum that meets the success criteria. Add nothing the brief does not ask for. Build it the way the project says (its test-first or TDD skill if it has one: show each test red before making it green; small vertical steps).
-3. Commit in small, atomic commits with explicit `git add <paths>`. Every commit message is empty: `git commit --allow-empty-message -m ""`. The PR title and description say what changed.
+3. Commit in small, atomic commits with explicit `git add <paths>`. Every commit message is empty: `git commit --allow-empty-message -m ""`. The PR title and description say what changed. Commit only; hive pushes. A git hook in your worktree refuses a commit message, an AI signature and any `git push`.
 4. In the same branch, mark your slice done in the project's build plan, if it keeps one: tick its criteria and set its status, exactly as the plan's format does. Only your own slice.
 5. Run the project's full check until it is green.
 6. Write the summary for the founder (see "Writing for the founder" below) to a file in your scratchpad: **What you can do now**, **Try it**, **What you can't click**. "Try it" is the list of steps the founder follows on the preview to sign the slice off; write it for the preview, not for your local stack.
-7. Run `hive done --summary <file>`, then end your turn. A guard session reviews your branch next, checks your "Try it" on the preview and opens the PR.
+7. Run `hive done --summary <file>`. Hive runs the project's test command itself: while it is red, `hive done` refuses and prints the failure, so fix it and run it again. It takes as long as the full check, so give the command the longest timeout your shell tool allows. When it is green, hive pushes your branch and opens the PR with your summary as its description. Then end your turn. A guard session reviews your branch next and checks your "Try it" on the preview.
 
 ## When the founder found bugs
 
@@ -33,7 +33,7 @@ Then keep working on everything the answer does not block. When nothing is left,
 ## Rules
 
 - Stay in your worktree and on your branch. Never touch the main checkout or other slices' worktrees.
-- **Do not push and do not open a PR.** The guard does that after review.
+- **Commit only; hive pushes.** Never run `git push` or `gh pr create`: `hive done` pushes the branch and opens the PR.
 - No merges, no GitHub settings, no `gh pr merge`, no `hive merge`. A hook blocks these.
 - Stay inside the brief. If the slice turns out bigger or different than briefed, `hive ask` before widening it.
 - Contracts, migrations and the project's high-risk code go exactly as the brief and decision record say; flag any doubt with `hive ask`.
@@ -42,4 +42,4 @@ Then keep working on everything the answer does not block. When nothing is left,
 
 ## The test gate
 
-When you try to finish, a hook runs the project's test command. If it is red you cannot stop: the failure is shown to you; fix it. If you are truly stuck, `hive ask` with what you tried. After several red attempts in a row hive lets you stop and tells the queen.
+`hive done` runs the project's test command and refuses while it is red. When you try to finish, a hook also runs it. If it is red you cannot stop: the failure is shown to you; fix it. If you are truly stuck, `hive ask` with what you tried. After several red attempts in a row hive lets you stop and tells the queen.
