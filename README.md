@@ -105,6 +105,9 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive cleanup <slice>       after merge: stop its stack, remove worktree and branch
     hive quota                 agent usage left
     hive config                the merged settings and their files
+    hive doctor                check this machine: ok/warn/fail per check, non-zero exit on a fail
+
+`hive doctor` prints hive's version (git describe of the install) and warns when it is behind `origin/main`; it finds each role's CLI (`[roles]` in `.hive.toml`, for example `worker = { cli = "codex", skills = ["tdd"] }`; every role defaults to `claude`) on PATH, `~/.local/bin` or `~/.local/node/bin`, never through a shell alias, and prints its version; it checks each listed skill has a readable `SKILL.md` where that CLI looks (`~/.claude/skills` for claude, `~/.agents/skills` for codex and agy, plus `~/.gemini/config/skills` for agy); and it checks `gh auth status` and `[commands] test`.
 
 ## Setup
 

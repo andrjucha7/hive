@@ -693,5 +693,186 @@ class AgentChoice(HiveCase):
         self.assertIn("--effort high", line)
 
 
+class Doctor(HiveCase):
+    """`hive doctor`: one ok/warn/fail line per check, non-zero exit when any check fails.
+    Runs a copy of hive installed from its own throwaway git repo, so the version check
+    never touches the real install or the network."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_home = self.tmp / "home"
+        self.fake_home.mkdir()
+        # the install: a git repo holding bin/hive, with a bare origin of its own
+        self.src_origin = self.tmp / "hive-origin.git"
+        self.src = self.tmp / "hive-src"
+        sh(["git", "init", "-q", "--bare", "-b", "main", str(self.src_origin)], self.tmp)
+        sh(["git", "init", "-q", "-b", "main", str(self.src)], self.tmp)
+        (self.src / "bin").mkdir()
+        shutil.copy2(HIVE, self.src / "bin" / "hive")
+        sh(f"git add bin/hive && git commit -qm v1 && git tag v1.0 && git remote add origin {self.src_origin} "
+           "&& git push -q origin main --tags", self.src, self.env)
+        self.cli("claude", "2.1.0 (Claude Code)")
+        self.cli("gh", "gh version 2.80.0")
+        self.skill(".claude/skills", "hive")
+
+    def cli(self, name, version, where=None):
+        d = where or self.bin
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / name
+        body = f'case "$1" in --version) echo "{version}" ;; auth) exit 0 ;; esac\n'
+        f.write_text("#!/bin/sh\n" + body)
+        f.chmod(0o755)
+        return f
+
+    def skill(self, folder, name):
+        d = self.fake_home / folder / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+
+    def roles(self, text):
+        (self.main / ".hive.toml").write_text(self.TOML + textwrap.dedent(text))
+
+    def doctor(self, env=None):
+        e = dict(self.env, HOME=str(self.fake_home), **(env or {}))
+        return subprocess.run([str(self.src / "bin" / "hive"), "doctor"], cwd=self.main, env=e,
+                              text=True, capture_output=True, input="")
+
+    def line(self, out, needle):
+        hits = [l for l in out.splitlines() if needle in l]
+        self.assertTrue(hits, f"no line with {needle!r} in:\n{out}")
+        return hits[0]
+
+    def test_all_green_exits_zero(self):
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for l in r.stdout.strip().splitlines():
+            self.assertRegex(l, r"^(ok|warn|fail) ")
+        self.assertNotIn("fail ", r.stdout)
+
+    def test_version_is_the_installs_git_describe(self):
+        r = self.doctor()
+        head = sh(["git", "rev-parse", "--short", "HEAD"], self.src).stdout.strip()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn("v1.0", l)
+        self.assertIn(head, l)
+
+    def test_version_warns_when_behind_main(self):
+        other = self.tmp / "hive-other"
+        sh(["git", "clone", "-q", str(self.src_origin), str(other)], self.tmp, self.env)
+        sh("git commit -q --allow-empty -m v2 && git commit -q --allow-empty -m v3 && git push -q origin main",
+           other, self.env)
+        r = self.doctor()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("2 commits behind", l)
+        self.assertEqual(r.returncode, 0, r.stdout)  # behind is a warning, not a failure
+
+    def test_version_offline_is_skipped_not_failed(self):
+        sh(["git", "remote", "set-url", "origin", str(self.tmp / "gone.git")], self.src)
+        r = self.doctor()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("v1.0", l)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_default_role_cli_is_claude_by_absolute_path_with_version(self):
+        r = self.doctor()
+        l = self.line(r.stdout, "cli claude")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn(str(self.bin / "claude"), l)
+        self.assertIn("2.1.0", l)
+        for role in ("queen", "worker", "guard", "crosscheck"):
+            self.assertIn(role, l)
+
+    def test_cli_found_in_local_bin_folders_outside_path(self):
+        self.roles("""
+            [roles]
+            worker = "hivetestcli"
+            crosscheck = "hivetestnode"
+        """)
+        self.cli("hivetestcli", "cli 0.9", where=self.fake_home / ".local/bin")
+        self.cli("hivetestnode", "node-cli 3.1", where=self.fake_home / ".local/node/bin")
+        r = self.doctor()
+        self.assertIn(str(self.fake_home / ".local/bin/hivetestcli"), self.line(r.stdout, "cli hivetestcli"))
+        self.assertIn("node-cli 3.1", self.line(r.stdout, "cli hivetestnode"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_missing_cli_is_red_and_exits_non_zero(self):
+        self.roles("""
+            [roles]
+            crosscheck = "hivenosuchcli"
+        """)
+        r = self.doctor()
+        l = self.line(r.stdout, "cli hivenosuchcli")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("crosscheck", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_skills_are_checked_in_each_clis_folders(self):
+        self.roles("""
+            [roles]
+            queen = { cli = "claude", skills = ["hive"] }
+            worker = { cli = "codex", skills = ["tdd"] }
+            crosscheck = { cli = "agy", skills = ["rev"] }
+        """)
+        self.cli("codex", "codex-cli 0.50")
+        self.cli("agy", "agy 1.2")
+        self.skill(".agents/skills", "tdd")
+        self.skill(".gemini/config/skills", "rev")
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.line(r.stdout, "skill hive").startswith("ok "))
+        self.assertIn(str(self.fake_home / ".agents/skills/tdd/SKILL.md"), self.line(r.stdout, "skill tdd"))
+        self.assertTrue(self.line(r.stdout, "skill rev").startswith("ok "))
+
+    def test_a_skill_in_another_clis_folder_does_not_count(self):
+        self.roles("""
+            [roles]
+            worker = { cli = "codex", skills = ["hive"] }
+        """)
+        self.cli("codex", "codex-cli 0.50")
+        r = self.doctor()  # hive is only in ~/.claude/skills, which codex does not read
+        l = self.line(r.stdout, "skill hive")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("worker", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_unreadable_skill_fails(self):
+        self.roles("""
+            [roles]
+            queen = { skills = ["locked"] }
+        """)
+        self.skill(".claude/skills", "locked")
+        f = self.fake_home / ".claude/skills/locked/SKILL.md"
+        f.chmod(0)
+        self.addCleanup(f.chmod, 0o644)
+        if os.access(f, os.R_OK):
+            self.skipTest("running as root: chmod cannot hide a file")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "skill locked").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_gh_not_signed_in_fails(self):
+        (self.bin / "gh").write_text("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "gh auth").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_gh_signed_in_is_ok(self):
+        self.assertTrue(self.line(self.doctor().stdout, "gh auth").startswith("ok "))
+
+    def test_missing_test_command_fails(self):
+        (self.main / ".hive.toml").write_text(self.TOML.replace('test = "test ! -e RED"', 'test = ""'))
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "test command").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("test ! -e RED", self.line(self.doctor_ok().stdout, "test command"))
+
+    def doctor_ok(self):
+        (self.main / ".hive.toml").write_text(self.TOML)
+        return self.doctor()
+
+
 if __name__ == "__main__":
     unittest.main()
