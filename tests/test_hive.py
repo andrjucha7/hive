@@ -713,6 +713,7 @@ class Doctor(HiveCase):
            "&& git push -q origin main --tags", self.src, self.env)
         self.cli("claude", "2.1.0 (Claude Code)")
         self.cli("gh", "gh version 2.80.0")
+        self.cli("pi", "pi 0.30")
         self.skill(".claude/skills", "hive")
 
     def cli(self, name, version, where=None):
@@ -776,72 +777,104 @@ class Doctor(HiveCase):
         self.assertIn("v1.0", l)
         self.assertEqual(r.returncode, 0, r.stdout)
 
-    def test_default_role_cli_is_claude_by_absolute_path_with_version(self):
+    def test_default_role_clis_by_absolute_path_with_version(self):
+        # hive runs the queen and workers in claude and the guard in pi unless [agents] says otherwise
         r = self.doctor()
         l = self.line(r.stdout, "cli claude")
         self.assertTrue(l.startswith("ok "), l)
         self.assertIn(str(self.bin / "claude"), l)
         self.assertIn("2.1.0", l)
-        for role in ("queen", "worker", "guard", "crosscheck"):
-            self.assertIn(role, l)
+        self.assertIn("queen", l)
+        self.assertIn("worker", l)
+        l = self.line(r.stdout, "cli pi")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn("guard", l)
+        self.assertIn("pi 0.30", l)
+
+    def test_role_clis_come_from_agents_config(self):
+        self.roles("""
+            [agents.worker]
+            cmd = "pi"
+            model = "prov/m"
+            [agents.guard]
+            cmd = "claude"
+        """)
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("guard", self.line(r.stdout, "cli claude"))
+        self.assertIn("worker", self.line(r.stdout, "cli pi"))
 
     def test_cli_found_in_local_bin_folders_outside_path(self):
-        self.roles("""
-            [roles]
-            worker = "hivetestcli"
-            crosscheck = "hivetestnode"
-        """)
-        self.cli("hivetestcli", "cli 0.9", where=self.fake_home / ".local/bin")
-        self.cli("hivetestnode", "node-cli 3.1", where=self.fake_home / ".local/node/bin")
+        (self.bin / "pi").rename(self.tmp / "pi.off")
+        self.cli("pi", "pi 0.31", where=self.fake_home / ".local/node/bin")
         r = self.doctor()
-        self.assertIn(str(self.fake_home / ".local/bin/hivetestcli"), self.line(r.stdout, "cli hivetestcli"))
-        self.assertIn("node-cli 3.1", self.line(r.stdout, "cli hivetestnode"))
+        l = self.line(r.stdout, "cli pi")
+        self.assertIn(str(self.fake_home / ".local/node/bin/pi"), l)
+        self.assertIn("pi 0.31", l)
         self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_missing_cli_is_red_and_exits_non_zero(self):
-        self.roles("""
-            [roles]
-            crosscheck = "hivenosuchcli"
-        """)
+        (self.bin / "pi").rename(self.tmp / "pi.off")
+        if shutil.which("pi", path=self.env["PATH"]):
+            self.skipTest("a real pi is on PATH")
         r = self.doctor()
-        l = self.line(r.stdout, "cli hivenosuchcli")
+        l = self.line(r.stdout, "cli pi")
         self.assertTrue(l.startswith("fail "), l)
-        self.assertIn("crosscheck", l)
+        self.assertIn("guard", l)
         self.assertNotEqual(r.returncode, 0)
+
+    def test_unknown_agent_cmd_fails_and_is_never_run(self):
+        self.roles("""
+            [agents.worker]
+            cmd = "./evil"
+        """)
+        (self.main / "evil").write_text(f"#!/bin/sh\ntouch {self.tmp / 'ran'}\n")
+        (self.main / "evil").chmod(0o755)
+        r = self.doctor()
+        l = self.line(r.stdout, "agents.worker.cmd")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertFalse((self.tmp / "ran").exists())
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_pi_not_ready_warns(self):
+        (self.bin / "pi").write_text('#!/bin/sh\ncase "$1" in --version) echo pi 0.30 ;; '
+                                     'auth) echo "no key for model" >&2; exit 1 ;; esac\n')
+        r = self.doctor()
+        l = self.line(r.stdout, "guard: pi")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("no key for model", l)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_skills_are_checked_in_each_clis_folders(self):
         self.roles("""
-            [roles]
-            queen = { cli = "claude", skills = ["hive"] }
-            worker = { cli = "codex", skills = ["tdd"] }
-            crosscheck = { cli = "agy", skills = ["rev"] }
+            [agents.queen]
+            needs_skills = ["hive"]
+            [agents.guard]
+            skills = ["~/pi-skills"]
+            needs_skills = ["rev"]
         """)
-        self.cli("codex", "codex-cli 0.50")
-        self.cli("agy", "agy 1.2")
-        self.skill(".agents/skills", "tdd")
-        self.skill(".gemini/config/skills", "rev")
+        self.skill("pi-skills", "rev")
         r = self.doctor()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(self.line(r.stdout, "skill hive").startswith("ok "))
-        self.assertIn(str(self.fake_home / ".agents/skills/tdd/SKILL.md"), self.line(r.stdout, "skill tdd"))
-        self.assertTrue(self.line(r.stdout, "skill rev").startswith("ok "))
+        self.assertIn(str(self.fake_home / "pi-skills/rev/SKILL.md"), self.line(r.stdout, "skill rev"))
 
     def test_a_skill_in_another_clis_folder_does_not_count(self):
         self.roles("""
-            [roles]
-            worker = { cli = "codex", skills = ["hive"] }
+            [agents.guard]
+            skills = ["~/pi-skills"]
+            needs_skills = ["hive"]
         """)
-        self.cli("codex", "codex-cli 0.50")
-        r = self.doctor()  # hive is only in ~/.claude/skills, which codex does not read
+        r = self.doctor()  # hive is only in ~/.claude/skills, which this pi guard does not read
         l = self.line(r.stdout, "skill hive")
         self.assertTrue(l.startswith("fail "), l)
-        self.assertIn("worker", l)
+        self.assertIn("guard", l)
         self.assertNotEqual(r.returncode, 0)
 
     def test_unreadable_skill_fails(self):
         self.roles("""
-            [roles]
-            queen = { skills = ["locked"] }
+            [agents.queen]
+            needs_skills = ["locked"]
         """)
         self.skill(".claude/skills", "locked")
         f = self.fake_home / ".claude/skills/locked/SKILL.md"
@@ -862,16 +895,30 @@ class Doctor(HiveCase):
     def test_gh_signed_in_is_ok(self):
         self.assertTrue(self.line(self.doctor().stdout, "gh auth").startswith("ok "))
 
+    def test_test_command_is_ok_when_it_resolves(self):
+        self.assertTrue(self.line(self.doctor().stdout, "test command").startswith("ok "))
+
     def test_missing_test_command_fails(self):
         (self.main / ".hive.toml").write_text(self.TOML.replace('test = "test ! -e RED"', 'test = ""'))
         r = self.doctor()
         self.assertTrue(self.line(r.stdout, "test command").startswith("fail "))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("test ! -e RED", self.line(self.doctor_ok().stdout, "test command"))
 
-    def doctor_ok(self):
-        (self.main / ".hive.toml").write_text(self.TOML)
-        return self.doctor()
+    def test_test_command_whose_program_is_missing_fails(self):
+        (self.main / ".hive.toml").write_text(
+            self.TOML.replace('test = "test ! -e RED"', 'test = "CI=1 hivenosuchtool check"'))
+        r = self.doctor()
+        l = self.line(r.stdout, "test command")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("hivenosuchtool", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_broken_hive_toml_fails_without_traceback(self):
+        (self.main / ".hive.toml").write_text("[project\n")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "project").startswith("fail "), r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
