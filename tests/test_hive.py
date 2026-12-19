@@ -79,6 +79,20 @@ class HiveCase(unittest.TestCase):
         return subprocess.run([str(exe), *args], cwd=cwd or self.main, env=e, text=True,
                               capture_output=True, input="" if stdin is None else stdin)  # never wait on stdin
 
+    def slice_wt(self, sid, *kv):
+        """A slice with a worktree and one commit, and a `gh` stub: `hive done` tests, pushes and opens the PR."""
+        wt = self.tmp / f"wt-{sid}"
+        sh(["git", "worktree", "add", "-q", "-b", f"hive/{sid}", str(wt), "origin/main"], self.main, self.env)
+        (wt / f"{sid}.txt").write_text(sid)
+        sh(["git", "add", f"{sid}.txt"], wt, self.env)
+        sh(["git", "commit", "-q", "--allow-empty-message", "-m", ""], wt, self.env)
+        if not (self.bin / "gh").exists():
+            (self.bin / "gh").write_text('#!/bin/sh\ncase "$1 $2" in\n  "pr create") echo https://github.com/me/demo/pull/9 ;;\n'
+                                        '  "pr view") exit 1 ;;\nesac\n')
+            (self.bin / "gh").chmod(0o755)
+        self.hive("set", sid, f"worktree={wt}", f"branch=hive/{sid}", "base=main", *kv)
+        return wt
+
     def state(self, sid):
         return json.loads((self.home / "state/demo/slices" / sid / "state.json").read_text())
 
@@ -185,7 +199,7 @@ class StopHook(HiveCase):
 class SliceFlow(HiveCase):
     def test_ask_answer_done_report(self):
         env = {"HIVE_MAIN": str(self.main), "HIVE_SLICE": "s1", "HIVE_ROLE": "worker"}
-        self.hive("set", "s1", "role=worker", "status=building", "branch=hive/s1", "base=main", "terminal=t5")
+        self.slice_wt("s1", "role=worker", "status=building", "terminal=t5")
         r = self.hive("ask", "Q: use A or B? I recommend A", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state("s1")["question"], "Q: use A or B? I recommend A")
@@ -197,23 +211,23 @@ class SliceFlow(HiveCase):
         self.assertIn("**Answer", (self.home / "state/demo/slices/s1/answers.md").read_text())
         summ = self.tmp / "summary.md"
         summ.write_text("## What you can do now\nx\n")
-        self.hive("done", "--summary", str(summ), env=env)
-        self.assertEqual(self.state("s1")["status"], "built")
+        r = self.hive("done", "--summary", str(summ), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.state("s1")["status"], self.state("s1")["pr"]), ("built", 9))
 
     def test_guard_done_records_pr_and_report(self):
         env = {"HIVE_MAIN": str(self.main), "HIVE_SLICE": "s1", "HIVE_ROLE": "guard"}
-        self.hive("set", "s1", "role=guard", "status=reviewing")
+        self.slice_wt("s1", "role=guard", "status=reviewing")
         rep = self.tmp / "rep.md"
         rep.write_text("Fixed: 2. Deferred: 1.")
         self.assertNotEqual(self.hive("done", env=env).returncode, 0)  # needs --report
-        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42", env=env)
+        r = self.hive("done", "--summary", str(rep), "--report", str(rep), env=env)
         self.assertNotEqual(r.returncode, 0)  # needs --open-hm
         self.assertIn("--open-hm", r.stderr)
-        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42",
-                      "--open-hm", "0", env=env)
+        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--open-hm", "0", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         st = self.state("s1")
-        self.assertEqual((st["status"], st["pr"], st["open_hm"]), ("pr-open", 42, 0))
+        self.assertEqual((st["status"], st["pr"], st["open_hm"]), ("pr-open", 9, 0))
 
     def test_spawn_queues_on_dependency_and_lane(self):
         brief = self.tmp / "brief.md"
@@ -264,7 +278,7 @@ class FounderReport(HiveCase):
         return {"HIVE_MAIN": str(self.main), "HIVE_SLICE": "s1", "HIVE_ROLE": role}
 
     def test_worker_done_needs_a_summary_for_the_founder(self):
-        self.hive("set", "s1", "role=worker", "status=building")
+        self.slice_wt("s1", "role=worker", "status=building")
         r = self.hive("done", env=self.env_for("worker"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--summary", r.stderr)
@@ -279,14 +293,14 @@ class FounderReport(HiveCase):
         self.assertEqual(self.hive("done", "--red", env=e).returncode, 0)
 
     def test_guard_done_needs_summary_and_full_report(self):
-        self.hive("set", "s1", "role=guard", "status=reviewing")
+        self.slice_wt("s1", "role=guard", "status=reviewing")
         rep, summ = self.tmp / "rep.md", self.tmp / "sum.md"
         rep.write_text("FULL REVIEW BODY")
         summ.write_text("## Try it\n1. Open the page.\n")
-        r = self.hive("done", "--report", str(rep), "--pr", "7", env=self.env_for("guard"))
+        r = self.hive("done", "--report", str(rep), env=self.env_for("guard"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--summary", r.stderr)
-        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--pr", "7", "--open-hm", "1",
+        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--open-hm", "1",
                       env=self.env_for("guard"))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.hive("report", "s1").stdout

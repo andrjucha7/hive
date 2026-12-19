@@ -513,6 +513,163 @@ def cmd_board(args: list[str]) -> None:
     print(board_line(e))
 
 
+# ---------------------------------------------------------------- gates
+
+def slice_env(pr: Project, st: dict) -> dict:
+    env = dict(os.environ)
+    if st.get("port") and pr.cfg["ports"].get("env"):
+        env[pr.cfg["ports"]["env"]] = str(st["port"])
+    return env
+
+
+def run_tests(pr: Project, sid: str, st: dict, wt: Path) -> tuple[int, str, int]:
+    """Run the project's test command in the worktree: (exit code, output, seconds). Output goes to test.log."""
+    t0 = time.time()
+    try:
+        res = run(pr.cfg["commands"]["test"], cwd=wt, check=False, env=slice_env(pr, st),
+                  timeout=int(pr.cfg["commands"]["test_timeout"]))
+        code, out = res.returncode, (res.stdout or "") + (res.stderr or "")
+    except subprocess.TimeoutExpired as e:  # its output is bytes even with text=True
+        part = b"".join(x if isinstance(x, bytes) else (x or "").encode() for x in (e.stdout, e.stderr))
+        code, out = 124, part.decode(errors="replace") + "\n(timed out)"
+    (pr.slice_dir(sid) / "test.log").write_text(out)
+    return code, out, int(time.time() - t0)
+
+
+def hive_push(cwd: Path, refspec: str, lease: bool = True) -> subprocess.CompletedProcess:
+    """Every push hive makes goes through here: HIVE_PUSH=1 is what the worktree's pre-push hook lets through."""
+    return run(["git", "push", "-q", *(["--force-with-lease"] if lease else []), "origin", refspec],
+               cwd=cwd, check=False, env=dict(os.environ, HIVE_PUSH="1"))
+
+
+# commit-msg and pre-push in every slice worktree; the other hooks hand over to the project's own
+GIT_HOOK_NAMES = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
+                  "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
+                  "post-merge", "pre-push", "post-rewrite", "post-index-change", "reference-transaction",
+                  "push-to-checkout", "pre-auto-gc", "sendemail-validate"]
+PRE_PUSH = ('[ "$HIVE_PUSH" = 1 ] || { echo "hive: workers and guards do not push; commit, then '
+            '\\`hive done\\` tests the branch and hive pushes it" >&2; exit 1; }\n')
+
+
+def install_git_hooks(pr: Project, sid: str, wt: Path) -> None:
+    """Point this worktree (only) at hive's hooks: --worktree config needs extensions.worktreeConfig."""
+    d = pr.slice_dir(sid) / "git-hooks"
+    d.mkdir(exist_ok=True)
+    if git("config", "extensions.worktreeConfig", cwd=wt, check=False) == "true":
+        # a respawn: drop our own setting so core.hooksPath below is the project's
+        git("config", "--worktree", "--unset", "core.hooksPath", cwd=wt, check=False)
+    orig = git("config", "core.hooksPath", cwd=wt, check=False)
+    if orig:
+        orig = Path(wt, os.path.expanduser(orig))
+    else:
+        orig = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)) / "hooks"
+    me = shlex.quote(str(Path(__file__).resolve()))
+    checks = {"commit-msg": f'{me} hook commit-msg "$1" || exit 1\n', "pre-push": PRE_PUSH}
+    for name in GIT_HOOK_NAMES:
+        check = checks.get(name, "")
+        h = shlex.quote(str(orig / name))
+        f = d / name
+        f.write_text(f'#!/bin/sh\n{check}[ -x {h} ] && exec {h} "$@"\nexit 0\n')
+        f.chmod(0o755)
+    git("config", "extensions.worktreeConfig", "true", cwd=wt)
+    git("config", "--worktree", "core.hooksPath", str(d), cwd=wt)
+
+
+def commit_msg_problem(text: str) -> str | None:
+    """Why a commit message breaks the rules (it stays empty, no AI signature), or None."""
+    text = re.split(r"(?m)^# -+ >8 -+$", text)[0]  # git commit -v: the diff below the scissors
+    body = "\n".join(l for l in text.splitlines() if not l.startswith("#")).strip()
+    if AI_CREDIT.search(body) or re.search(r"(?im)^\s*(co-authored-by|generated\s+(with|by))\b", body):
+        return "remove the AI signature (Co-Authored-By, Generated with …); commit messages stay empty: " + EMPTY_COMMIT
+    return "commit messages stay empty: " + EMPTY_COMMIT if body else None
+
+
+def hook_commit_msg(path: str) -> None:
+    """git commit-msg hook: early feedback; `hive done` checks every message again before it pushes."""
+    why = commit_msg_problem(Path(path).read_text(errors="replace") if path else "")
+    if why:
+        die(why)
+
+
+def gate(pr: Project, sid: str, st: dict) -> dict:
+    """`hive done`'s gate: committed work, the project's tests green, then hive pushes the branch."""
+    wt = Path(st.get("worktree") or "/nonexistent")
+    if not wt.exists():
+        die(f"{sid} has no worktree ({st.get('worktree')}); hive pushes from the slice's worktree")
+    dirty = git("status", "--porcelain", cwd=wt, check=False)
+    if dirty:  # untracked files too: the tests would see them, the pushed branch would not
+        die(f"there are uncommitted changes or untracked files:\n{dirty}\ncommit them (git add <paths>; "
+            f"{EMPTY_COMMIT}), add them to .gitignore or remove them, then run `hive done` again")
+    base = f"origin/{st.get('base', pr.base)}"
+    if git("rev-list", "--count", f"{base}..HEAD", cwd=wt, check=False) in ("", "0"):
+        die(f"nothing is committed on {st['branch']} beyond {base}; commit your work, then run `hive done` again")
+    for msg in git("log", "--format=%B%x00", f"{base}..HEAD", cwd=wt).split("\0"):
+        why = commit_msg_problem(msg)  # also commits made with --no-verify
+        if why:
+            die(f"{why}\nReword the commits since {base} with empty messages, then run `hive done` again")
+    sha, fp = git("rev-parse", "HEAD", cwd=wt), fingerprint(wt)
+    test = pr.cfg["commands"].get("test")
+    if test and st.get("green_fp") == fp:
+        print(f"`{test}` was green on exactly this state already")
+    elif test:
+        code, out, took = run_tests(pr, sid, st, wt)
+        st = pr.load(sid)
+        if code != 0:
+            st["last_test"] = f"FAIL {now()} ({took}s, exit {code})"
+            pr.save(sid, st)
+            tail = "\n".join(out.strip().splitlines()[-60:])
+            die(f"`{test}` is red (exit {code}); {sid} is not done. Fix it, then run `hive done` again "
+                f"(`hive ask` if you are stuck). Full log: {pr.slice_dir(sid) / 'test.log'}\n\n{tail}")
+        if fingerprint(wt) != fp:
+            die("the worktree changed while the tests ran; commit what changed (or remove it), "
+                "then run `hive done` again")
+        st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
+        pr.save(sid, st)
+    else:
+        print("note: the project has no [commands] test, so hive pushes without a test run")
+    res = hive_push(wt, f"{sha}:refs/heads/{st['branch']}")
+    if res.returncode != 0:
+        die(f"hive could not push {st['branch']}: {(res.stderr or res.stdout).strip()}")
+    st["pushed_sha"] = sha  # hive merge only merges this commit
+    pr.save(sid, st)
+    return st
+
+
+def refuse_ai_signature(*files: str) -> None:
+    for f in files:
+        if AI_CREDIT.search(Path(f).read_text(errors="replace")):
+            die(f'remove the AI signature ("Generated with …", "Co-Authored-By: <AI>", 🤖) from {f}, then run `hive done` again')
+
+
+def slice_title(pr: Project, sid: str) -> str:
+    """The PR title: the brief's first line (its heading), else the slice ID."""
+    brief = pr.slice_dir(sid) / "brief.md"
+    for line in (brief.read_text().splitlines() if brief.exists() else []):
+        if line.strip("# \t"):
+            return line.strip("# \t")[:120]
+    return sid
+
+
+def open_or_update_pr(pr: Project, sid: str, st: dict, body: str, edit: bool, title: str | None) -> dict:
+    """Hive opens the slice's PR the first time one is needed; later it only updates the body (if `edit`)."""
+    repo = pr.repo_slug()
+    if st.get("pr"):
+        if edit:
+            res = run(["gh", "pr", "edit", str(st["pr"]), "-R", repo, "--body-file", body], check=False)
+            if res.returncode != 0:
+                die(f"hive pushed {st['branch']} but could not update PR #{st['pr']}: {(res.stderr or res.stdout).strip()}")
+        return st
+    res = run(["gh", "pr", "create", "-R", repo, "--base", st.get("base", pr.base), "--head", st["branch"],
+               "--title", title or slice_title(pr, sid), "--body-file", body], check=False)
+    if res.returncode != 0:
+        die(f"hive pushed {st['branch']} but could not open its PR: {(res.stderr or res.stdout).strip()}")
+    url = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+    m = re.search(r"/pull/(\d+)", url)
+    st["pr"] = int(m.group(1)) if m else url
+    pr.log(f"{sid}: opened PR {url}")
+    return st
+
+
 # ---------------------------------------------------------------- merges
 
 def rebase_one(pr: Project, sid: str, st: dict) -> str:
@@ -521,7 +678,7 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     wt = Path(st.get("worktree", ""))
     if not wt.exists():
         return "no-worktree"
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
+    if git("status", "--porcelain", cwd=wt, check=False):
         return "dirty"
     base = st.get("base", pr.base)
     run(["git", "fetch", "-q", "origin", base], cwd=wt, check=False)
@@ -529,24 +686,17 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     if run(["git", "rebase", f"origin/{base}"], cwd=wt, check=False).returncode != 0:
         run(["git", "rebase", "--abort"], cwd=wt, check=False)
         return "conflict"
-    if git("rev-parse", "HEAD", cwd=wt) == before:
+    sha = git("rev-parse", "HEAD", cwd=wt)
+    if sha == before:
         return "current"
-    test = pr.cfg["commands"].get("test")
-    if test:
-        env = dict(os.environ)
-        if st.get("port") and pr.cfg["ports"].get("env"):
-            env[pr.cfg["ports"]["env"]] = str(st["port"])
-        try:
-            res = run(test, cwd=wt, check=False, env=env, timeout=int(pr.cfg["commands"]["test_timeout"]))
-            code, out = res.returncode, (res.stdout or "") + (res.stderr or "")
-        except subprocess.TimeoutExpired:
-            code, out = 124, "(timed out)"
-        (pr.slice_dir(sid) / "test.log").write_text(out)
-        if code != 0:
-            return "red"
-    res = run(["git", "push", "-q", "--force-with-lease", "origin", f"HEAD:refs/heads/{st['branch']}"],
-              cwd=wt, check=False)
-    return "clean" if res.returncode == 0 else "push-failed"
+    if pr.cfg["commands"].get("test") and run_tests(pr, sid, st, wt)[0] != 0:
+        return "red"
+    if hive_push(wt, f"{sha}:refs/heads/{st['branch']}").returncode != 0:
+        return "push-failed"
+    st = pr.load(sid)
+    st["pushed_sha"] = sha
+    pr.save(sid, st)
+    return "clean"
 
 
 REBASE_NOTE = {"conflict": "the rebase on main conflicts", "red": "the tests fail after the rebase on main",
@@ -601,6 +751,8 @@ def fast_lane_problems(pr: Project, st: dict, info: dict) -> list[str]:
         p.append("the PR is not open and ready")
     if info.get("mergeable") == "CONFLICTING":
         p.append("the PR has merge conflicts")
+    if not st.get("pushed_sha") or info.get("headRefOid") != st["pushed_sha"]:
+        p.append("the PR head is not the commit hive tested and pushed")
     files = [f["path"] for f in info.get("files", [])]
     for key, label in (("high_risk", "high-risk"), ("ui_paths", "UI")):
         hit = matches(files, pr.cfg["review"][key])
@@ -672,7 +824,8 @@ def cmd_revert(args: list[str]) -> None:
     try:
         git("revert", "--no-commit", oid, cwd=wt)
         git("commit", "--allow-empty-message", "-m", "", cwd=wt)  # commit messages stay empty
-        git("push", "-q", "-u", "origin", branch, cwd=wt)
+        if hive_push(wt, branch, lease=False).returncode != 0:
+            die(f"could not push {branch}")
         url = run(["gh", "pr", "create", "-R", pr.repo_slug(), "--base", base, "--head", branch,
                    "--title", f"Revert {sid}", "--body", f"Reverts #{st['pr']} ({sid})."], cwd=wt).stdout.strip()
     finally:
@@ -898,6 +1051,7 @@ def cmd_spawn(args: list[str]) -> None:
             fh.write("\n.claude/settings.local.json\n")
     (wt / ".claude").mkdir(exist_ok=True)
     (wt / ".claude" / "settings.local.json").write_text(json.dumps(worker_settings(pr), indent=2) + "\n")
+    install_git_hooks(pr, sid, wt)
 
     port = allocate_port(pr, sid)
     if port:
@@ -921,15 +1075,16 @@ def cmd_spawn(args: list[str]) -> None:
     elif st.get("rebase") in REBASE_NOTE:
         first = (f"hive guard for slice {sid}. Another slice merged and {REBASE_NOTE[st['rebase']]}. "
                  f"Rebase onto origin/{st['base']}, resolve it (`hive ask` if a conflict needs a decision), "
-                 f"make the full check green, push with --force-with-lease, then run `hive done --rebased`. "
+                 f"make the full check green and commit, then run `hive done --rebased` (it tests and pushes). "
                  f"Update the PR body only if what the founder sees changed. Brief: {sd / 'brief.md'}.")
     else:
         first = (f"hive guard for slice {sid}. Review the range origin/{st['base']}...HEAD with /rev, "
-                 f"then push this branch and open its PR as your instructions say. Brief: {sd / 'brief.md'}. "
+                 f"then finish with `hive done` as your instructions say (hive pushes and updates the PR). "
+                 f"Brief: {sd / 'brief.md'}. "
                  f"The worker's summary: {sd / 'summary.md'}.")
         if bugs.exists():
             first += (f" The founder reported bugs ({bugs}): check each fix on the preview, "
-                      f"then update the existing PR #{st.get('pr')} body.")
+                      f"then `hive done` puts your full report in PR #{st.get('pr')}.")
     if agent["cmd"] == "pi":
         env["HIVE_BIN"] = str(Path(__file__).resolve())
         env["HIVE_TEST_TIMEOUT"] = str(pr.cfg["commands"]["test_timeout"])
@@ -1028,49 +1183,61 @@ def cmd_answer(args: list[str]) -> None:
 
 
 def cmd_done(args: list[str]) -> None:
-    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False,
-                             "open-hm": True, "rebased": False})
+    o, extra = parse_opts(args, {"summary": True, "report": True, "red": False,
+                             "open-hm": True, "rebased": False, "title": True})
+    if extra:  # hive opens the slice's own PR, so there is no --pr to point it elsewhere
+        die(f"unknown argument(s) for hive done: {' '.join(extra)}")
     pr = Project.find()
     sid, st = current_slice(pr)
     sd = pr.slice_dir(sid)
+    guard = st.get("role") == "guard"
     if o.get("rebased"):
         # a guard that only fixed a rebase after another merge: the review and reports stand
-        if st.get("role") != "guard":
+        if not guard:
             die("--rebased is for a guard that fixed a rebase")
+        st = gate(pr, sid, st)
         st.pop("rebase", None)
         st["status"] = "pr-open" if st.get("pr") else "reviewed"
         st["done_at"] = now()
         pr.save(sid, st)
         notify_queen(pr, f"[hive] {sid}: rebased on main and green again (guard finished)")
-        print(f"{sid} is {st['status']}; end your turn now")
+        print(f"{sid} is {st['status']}; hive pushed {st['branch']}. End your turn now")
         return
-    if (sd / "question.md").exists() and st.get("role") == "worker" and not o.get("red"):
+    if (sd / "question.md").exists() and not guard and not o.get("red"):
         print("note: a question is still open; the queen relays it before the guard starts")
-    if st.get("role") == "guard" and ("report" not in o or "summary" not in o or "open-hm" not in o):
-        die("the guard finishes with --summary <short report> --report <full PR body> --pr <number or url> "
-            "--open-hm <number of H and M findings not fixed>")
-    if "open-hm" in o:
-        if not o["open-hm"].isdigit():
-            die("--open-hm is a number: the H and M findings that are not fixed")
-        st["open_hm"] = int(o["open-hm"])
-    if st.get("role") != "guard" and not o.get("red") and "summary" not in o:
+    if guard and ("report" not in o or "summary" not in o or "open-hm" not in o):
+        die("the guard finishes with --summary <short report> --report <full PR body> --open-hm <number of H "
+            "and M findings not fixed> (hive tests, pushes and opens or updates the PR)")
+    if "open-hm" in o and not o["open-hm"].isdigit():
+        die("--open-hm is a number: the H and M findings that are not fixed")
+    if not guard and o.get("red"):
+        st["status"], st["done_at"] = "red", now()  # gave up: nothing is tested or pushed
+        pr.save(sid, st)
+        notify_queen(pr, f"[hive] {sid}: red ({st.get('role')} finished)")
+        print(f"{sid} is red; end your turn now")
+        return
+    if not guard and "summary" not in o:
         die("the worker finishes with --summary <file>: What you can do now, Try it, What you can't click")
-    if "summary" in o:
-        (sd / "summary.md").write_text(Path(o["summary"]).read_text())
-    if st.get("role") == "guard":
+    texts = [o["summary"]] + ([o["report"]] if guard else [])
+    for f in texts:
+        if not Path(f).is_file():
+            die(f"no such file: {f}")
+    refuse_ai_signature(*texts)
+    st = gate(pr, sid, st)
+    # the worker opens the PR with its summary; the guard puts the full report in its body
+    st = open_or_update_pr(pr, sid, st, o["report"] if guard else o["summary"], edit=guard, title=o.get("title"))
+    (sd / "summary.md").write_text(Path(o["summary"]).read_text())
+    if guard:
         (sd / "report.md").write_text(Path(o["report"]).read_text())
-        if "pr" in o:
-            m = re.search(r"(\d+)$", o["pr"].rstrip("/"))
-            st["pr"] = int(m.group(1)) if m else o["pr"]
-        st["status"] = "pr-open" if st.get("pr") else "reviewed"
+        st["open_hm"] = int(o["open-hm"])
+        st["status"] = "pr-open"
     else:
-        st["status"] = "red" if o.get("red") else "built"
-        if not o.get("red"):
-            st.pop("bugs_open", None)
+        st["status"] = "built"
+        st.pop("bugs_open", None)
     st["done_at"] = now()
     pr.save(sid, st)
-    notify_queen(pr, f"[hive] {sid}: {st['status']} ({st.get('role')} finished)")
-    print(f"{sid} is {st['status']}; end your turn now")
+    notify_queen(pr, f"[hive] {sid}: {st['status']} ({st.get('role')} finished, PR #{st.get('pr')})")
+    print(f"{sid} is {st['status']}; hive pushed {st['branch']} (PR #{st.get('pr')}). End your turn now")
 
 
 def pr_view(repo: str, number) -> dict:
@@ -1374,7 +1541,7 @@ def cmd_screens(args: list[str]) -> None:
         tree = run(["git", "write-tree"], cwd=pr.main, env=env).stdout.strip()
         commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-F", os.devnull,
                      cwd=pr.main)
-        res = run(["git", "push", "-q", "origin", f"{commit}:refs/heads/{branch}"], cwd=pr.main, check=False)
+        res = hive_push(pr.main, f"{commit}:refs/heads/{branch}", lease=False)
         if res.returncode == 0:
             break
         time.sleep(1 + attempt)
@@ -1567,6 +1734,9 @@ GENERIC_NEVER = [
     (r"\bprettier\b", "no prettier"),
     (r"\bgit\s+(reset\s+--hard\s+origin/main|checkout\s+main\b|switch\s+main\b)", "stay on your own branch"),
     (r"\bgit\s+merge(\s|$)", "rebase onto origin/main instead of merging; merging to main is the founder's job"),
+    (r"\bHIVE_PUSH\s*=", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
+    (r"--no-verify\b|\bgit\s+(-C\s+\S+\s+)?commit\b[^\n;&|]*\s-n\b", "the git hooks stay on (no --no-verify)"),
+    (r"(?i)\bcore\.hookspath\b|\bGIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)", "the git hooks stay as hive installed them"),
 ]
 
 
@@ -1768,19 +1938,8 @@ def hook_stop() -> None:
     fp = fingerprint(wt)
     if st.get("green_fp") == fp:
         sys.exit(0)
-    env = dict(os.environ)
-    if st.get("port") and pr.cfg["ports"].get("env"):
-        env[pr.cfg["ports"]["env"]] = str(st["port"])
     log = sd / "test.log"
-    t0 = time.time()
-    try:
-        res = subprocess.run(["bash", "-c", test], cwd=wt, env=env, text=True, capture_output=True,
-                             timeout=int(pr.cfg["commands"]["test_timeout"]))
-        code, output = res.returncode, (res.stdout or "") + (res.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        code, output = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
-    log.write_text(output)
-    took = int(time.time() - t0)
+    code, output, took = run_tests(pr, sid, st, wt)
     st = pr.load(sid)
     if code == 0:
         st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
@@ -1821,9 +1980,9 @@ HELP = """hive: queen + workers + guard on Herdr
   hive board [--all]         the board lines for this slice (decisions, overlapping files)
   hive board decision|touches|blocked "<text>" [--slice S] [--files a,b]   post a line
   hive board clear           queen: empty the board at the end of a round
-  hive done --summary F      worker: finished (or --red: gave up)
-  hive done --summary F --report F --pr N --open-hm N   guard: reports, PR, open H/M findings
-  hive done --rebased        guard: fixed a rebase after another slice merged
+  hive done --summary F [--title T]   worker: tests, pushes the branch, opens the PR (or --red: gave up)
+  hive done --summary F --report F --open-hm N   guard: tests, pushes, puts the report in the PR body
+  hive done --rebased        guard: fixed a rebase after another slice merged (tests, pushes)
   hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks
   hive revert <slice>        open a PR that reverts a merged slice
   hive report <slice>        the short report for the founder: preview, Try it, review in short
@@ -1861,7 +2020,9 @@ def main() -> None:
     if cmd in ("help", "-h", "--help"):
         print(HELP)
     elif cmd == "hook":
-        {"pretool": hook_pretool, "stop": hook_stop}.get(rest[0] if rest else "", lambda: die("hook pretool|stop"))()
+        hooks = {"pretool": hook_pretool, "stop": hook_stop,
+                 "commit-msg": lambda: hook_commit_msg(rest[1] if len(rest) > 1 else "")}
+        hooks.get(rest[0] if rest else "", lambda: die("hook pretool|stop|commit-msg"))()
     elif cmd in table and rest and rest[0] in ("-h", "--help"):
         print(command_help(cmd))  # never pass --help on: `hive ask --help` once sent "--help" as a question
     elif cmd in table:
