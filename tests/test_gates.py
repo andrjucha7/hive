@@ -107,6 +107,15 @@ class Gates(HiveCase):
         self.assertIn("timed out", log)
         self.assertNotIn("b'", log)
 
+    def test_done_refuses_a_commit_message_that_skipped_the_hook(self):
+        (self.wt / "feature.txt").write_text("x\n")
+        self.git("add", "feature.txt")
+        self.assertEqual(self.git("commit", "-q", "--no-verify", "-m", "sneaky").returncode, 0)
+        r = self.done("--summary", str(self.summary))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commit messages stay empty", r.stderr)
+        self.assertEqual(self.remote_head(), "")
+
     def test_done_records_the_commit_it_tested_and_pushed(self):
         self.commit("feature.txt")
         self.assertEqual(self.done("--summary", str(self.summary)).returncode, 0)
