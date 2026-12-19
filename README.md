@@ -13,7 +13,7 @@ How a round flows, with the gates that hold it together: [docs/flow.md](docs/flo
 | **queen** | the terminal tab you run `hive` in, main checkout | plans the round with you, writes briefs, spawns workers and guards, sums up questions for you, gives you the short report before every full-lane merge, merges fast-lane slices with `hive merge`, sends your bugs back | edits project code (unless you tell it to), pushes, `gh pr merge` |
 | **worker** | own tab, own worktree `~/.hive/worktrees/<project>/<slice>`, branch `hive/<slice>` | builds the slice test-first, marks it done in the build plan, writes the summary with the "Try it" steps, `hive done --summary` (hive tests, pushes and opens the PR) | pushes, opens PRs, merges |
 | **guard** | replaces the worker in the same worktree; runs in Pi on a second model by default | rebases, reviews, scores each finding (H/M/L and confidence), starts the preview, follows "Try it" in a browser and takes screenshots, `hive done --summary --report --open-hm` (hive tests, pushes and puts the report in the PR body) | pushes, merges |
-| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; after a merge rebases the other open slices (a script; a guard only on a conflict or red tests); stops previews at merge, close or after `idle_hours` | — |
+| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; plans a fix slice when main or a nightly turns red; after a merge rebases the other open slices (a script; a guard only on a conflict or red tests); stops previews at merge, close or after `idle_hours` | — |
 
 ## The flow
 
@@ -28,6 +28,16 @@ How a round flows, with the gates that hold it together: [docs/flow.md](docs/flo
 8. The watcher (or you: "merged S3") tells the queen, which runs `hive cleanup` and starts what waited for it, from fresh main. The watcher also rebases every other open slice on the new main, runs the tests and pushes; a conflict or red tests start that slice's guard (`hive done --rebased`). After each round the queen gives you a summary of 8 lines or fewer and clears the board.
 
 Everything you read follows `prompts/writing.md` (short imperative sentences, based on ASD-STE100, with length limits: replies 7 lines, status 10, round summary 8, Review in short 5; Try it is never shortened). hive appends it to every role's prompt.
+
+## Red main (Q22)
+
+No new slice starts while main is red. `hive spawn` checks GitHub Actions first: main is red when the latest completed run of any workflow on main's head commit failed, or when the latest run of a workflow in `[ci] nightly` failed. A red main queues the slice (exit 75). A fix slice starts anyway: `hive spawn <slice> --fix`, or a brief whose first line holds `[fix]`. Guards and slices that already started are not held. When gh cannot answer (offline), spawn warns and starts.
+
+    [ci]
+    main_branch = "main"     # default: project.base
+    nightly = ["nightly"]    # workflow names; default none
+
+When the watcher sees main or a nightly turn red, it plans one fix slice per failure (`fix-main-<sha7>` or `fix-<workflow>-<date>`), with a brief that names the workflow, the run URL and the failed jobs, posts a `blocked` board line and tells the queen. It does not spawn it. `hive quarantine <test-id> --slice <fix-slice> [--days N]` records a flaky test for at most 7 days; `hive status` shows main's state on its first line, then the quarantines, and marks expired ones EXPIRED. hive only records quarantines; the project's test runner does not read them.
 
 ## The board
 
@@ -88,8 +98,8 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive queen --here          a queen resumed outside hive: send hive's messages to this tab
     hive inbox                 queen: messages missed while her tab was gone
     hive init                  write a .hive.toml template into this repo
-    hive status [--json]       slices, sessions, PRs, open questions, usage left
-    hive spawn <slice> ...     start a worker (or --role guard); --files a,b, --fast | --full, --claude
+    hive status [--json]       main green/red, quarantines, slices, sessions, PRs, open questions, usage left
+    hive spawn <slice> ...     start a worker (or --role guard); --files a,b, --fast | --full, --claude, --fix
     hive set <slice> k=v ...   plan or correct a slice's state
     hive ask "<question>"      worker/guard → you, through the queen (the queen gets the file path)
     hive answer <slice> "<a>"  queen → the slice's session
@@ -103,7 +113,8 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive preview start [<s>] | stop <s> | list
     hive screens <png> ...     guard: screenshots to the screens branch, prints Markdown links
     hive bug <slice> "<text>"  queen: you found a bug; back to a worker
-    hive watch [--interval S]  merge watcher (the queen starts it)
+    hive watch [--interval S]  merge and red-main watcher (the queen starts it)
+    hive quarantine <test> --slice <fix-slice> [--days N]   record a flaky test, at most 7 days
     hive cleanup <slice>       after merge: stop its stack, remove worktree and branch
     hive quota                 agent usage left
     hive config                the merged settings and their files

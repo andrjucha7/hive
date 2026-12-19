@@ -61,6 +61,9 @@ class HiveCase(unittest.TestCase):
             esac
         """))
         (self.bin / "quota-axi").write_text("#!/bin/sh\nexit 1\n")
+        # stub gh: no PR yet, `pr create` opens #9, CI has no runs (never the real GitHub)
+        (self.bin / "gh").write_text('#!/bin/sh\ncase "$1 $2" in\n  "pr create") echo https://github.com/me/demo/pull/9 ;;\n'
+                                    '  "pr view") exit 1 ;;\n  "run list") echo "[]" ;;\nesac\n')
         for f in self.bin.iterdir():
             f.chmod(0o755)
         g = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}

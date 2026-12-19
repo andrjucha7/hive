@@ -50,6 +50,9 @@ DEFAULTS = {
     "agents": {},
     # Older form of agents.<role>.effort: [effort] worker = "medium", guard = "high".
     "effort": {},
+    # [ci] main_branch: the branch whose CI must be green before a slice starts (default: project.base).
+    # nightly: workflow names whose latest run must be green too.
+    "ci": {"main_branch": "", "nightly": []},
 }
 
 AGENTS = ("claude", "pi")
@@ -798,6 +801,150 @@ def cmd_revert(args: list[str]) -> None:
     print(f"Revert PR for {sid}: {url}. Merge it on GitHub to undo the slice.")
 
 
+# ---------------------------------------------------------------- CI: red main (Q22)
+
+CI_RED = ("failure", "timed_out", "startup_failure")
+QUARANTINE_MAX_DAYS = 7
+
+
+def gh_json(args: list[str]):
+    """Run `gh ... --json` and parse it; None when gh fails, times out or prints no JSON."""
+    try:
+        res = run(["gh", *args], check=False, timeout=30)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout)
+    except ValueError:
+        return None
+
+
+RUN_FIELDS = "conclusion,headSha,workflowName,status,url,databaseId,event,createdAt"
+
+
+def ci_failures(pr: Project) -> tuple[str, list[dict]]:
+    """Main's CI state: ("green" | "red" | "unknown", failures). Main is red when the latest
+    completed run of any workflow on main's head commit failed, or the latest completed run
+    of a nightly workflow from [ci] nightly failed. Unknown when gh cannot tell."""
+    ci = pr.cfg["ci"]
+    repo, branch, nightly = pr.repo_slug(), ci.get("main_branch") or pr.base, list(ci.get("nightly", []))
+    runs = gh_json(["run", "list", "-R", repo, "--branch", branch, "--limit", "50", "--json", RUN_FIELDS])
+    if not isinstance(runs, list):
+        return "unknown", []
+    fails, seen = [], set()
+    head = runs[0].get("headSha") if runs else None
+    for r in runs:  # newest first
+        wf = r.get("workflowName")
+        if r.get("headSha") != head or wf in nightly or r.get("status") != "completed" or wf in seen:
+            continue
+        seen.add(wf)
+        if r.get("conclusion") in CI_RED:
+            fails.append(dict(r, kind="main"))
+    for wf in nightly:
+        nr = gh_json(["run", "list", "-R", repo, "--workflow", wf, "--limit", "10", "--json", RUN_FIELDS])
+        if not isinstance(nr, list):
+            return "unknown", fails
+        last = next((r for r in nr if r.get("status") == "completed"), None)
+        if last and last.get("conclusion") in CI_RED:
+            fails.append(dict(last, kind="nightly", workflowName=last.get("workflowName") or wf))
+    return ("red" if fails else "green"), fails
+
+
+def ci_line(f: dict) -> str:
+    where = f"main {str(f.get('headSha'))[:7]}" if f["kind"] == "main" else f"nightly {f['createdAt'][:10]}"
+    return f"{f.get('workflowName')} failed on {where} ({f.get('url')})"
+
+
+def fix_slice_id(f: dict) -> str:
+    if f["kind"] == "main":
+        return f"fix-main-{str(f.get('headSha'))[:7]}"
+    return slug(f"fix-{f.get('workflowName')}-{(f.get('createdAt') or now())[:10]}")
+
+
+def is_fix(pr: Project, sid: str, st: dict) -> bool:
+    brief = pr.slice_dir(sid) / "brief.md"
+    first = brief.read_text().lstrip().split("\n", 1)[0] if brief.exists() else ""
+    return bool(st.get("fix")) or "[fix]" in first.lower()
+
+
+def open_fix_slices(pr: Project) -> None:
+    """Watcher: for each failure on main or a nightly, plan one fix slice (once), put it on
+    the board and tell the queen. It never spawns the slice."""
+    state, fails = ci_failures(pr)
+    by_slice: dict[str, list[dict]] = {}
+    for f in fails:
+        by_slice.setdefault(fix_slice_id(f), []).append(f)
+    for sid, fs in by_slice.items():
+        if pr.load(sid):
+            continue  # already opened for this failure
+        items = []
+        for f in fs:
+            view = gh_json(["run", "view", str(f.get("databaseId")), "-R", pr.repo_slug(), "--json", "jobs"]) or {}
+            f["jobs"] = [j.get("name") for j in view.get("jobs", []) if j.get("conclusion") in CI_RED]
+            items.append(f)
+        what = "main" if fs[0]["kind"] == "main" else f"nightly {fs[0].get('workflowName')}"
+        lines = [f"[fix] {what} is red: no new slice starts until this one merges (Q22).", ""]
+        for f in items:
+            lines += [f"- workflow: {f.get('workflowName')}", f"- run: {f.get('url')}",
+                      f"- commit: {f.get('headSha')}", f"- failed jobs: {', '.join(f['jobs']) or '?'}"]
+        lines += ["", "Find the cause and fix it test-first. A test that only fails now and then may be "
+                      "quarantined for at most 7 days: `hive quarantine <test-id> --slice " + sid + "`."]
+        (pr.slice_dir(sid) / "brief.md").write_text("\n".join(lines) + "\n")
+        f0 = items[0]
+        pr.save(sid, {"slice": sid, "created_at": now(), "status": "planned", "fix": True,
+                      "ci": {"workflow": f0.get("workflowName"), "url": f0.get("url"), "sha": f0.get("headSha"),
+                             "jobs": f0["jobs"], "kind": f0["kind"]}})
+        pr.log(f"{what} is red: {'; '.join(ci_line(f) for f in items)}; planned {sid}")
+        board_post(pr, sid, "blocked", f"{what} is red ({f0.get('workflowName')}); fix first", quiet=True)
+        msg = (f"[hive] {what} is red: {ci_line(f0)}; failed jobs: {', '.join(f0['jobs']) or '?'}. "
+               f"Fix slice {sid} is planned (brief {pr.slice_dir(sid) / 'brief.md'}); "
+               f"spawn it first: no other slice starts while main is red.")
+        print(msg, flush=True)
+        notify_queen(pr, msg)
+
+
+def quarantine_read(pr: Project) -> list[dict]:
+    f = pr.state_dir / "quarantine.json"
+    items = json.loads(f.read_text()) if f.exists() else []
+    for q in items:
+        q["expired"] = q["expires"] <= now()
+    return items
+
+
+def cmd_quarantine(args: list[str]) -> None:
+    usage = "usage: hive quarantine <test-id> --slice <fix-slice> [--days N]  (N at most 7) | hive quarantine"
+    o, pos = parse_opts(args, {"slice": True, "days": True})
+    pr = Project.find()
+    items = quarantine_read(pr)
+    if not pos:
+        for q in items:
+            print(quarantine_line(q))
+        if not items:
+            print("no quarantined tests")
+        return
+    if len(pos) != 1 or not o.get("slice"):
+        die(usage)
+    try:
+        days = int(o.get("days", QUARANTINE_MAX_DAYS))
+    except ValueError:
+        die(usage)
+    if not 1 <= days <= QUARANTINE_MAX_DAYS:
+        die(f"a quarantine lasts 1 to {QUARANTINE_MAX_DAYS} days")
+    until = datetime.fromtimestamp(time.time() + days * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    q = {"test": pos[0], "slice": slug(o["slice"]), "at": now(), "expires": until}
+    keep = [{k: v for k, v in x.items() if k != "expired"} for x in items if x["test"] != pos[0]]
+    (pr.state_dir / "quarantine.json").write_text(json.dumps(keep + [q], indent=2) + "\n")
+    pr.log(f"quarantine: {pos[0]} for {q['slice']} until {until}")
+    print(f"quarantined {pos[0]} until {until} (fix slice {q['slice']})")
+
+
+def quarantine_line(q: dict) -> str:
+    tag = f"EXPIRED {q['expires']} (red: fix it or take the test out)" if q["expired"] else f"until {q['expires']}"
+    return f"quarantine: {q['test']} · fix slice {q['slice']} · {tag}"
+
+
 # ---------------------------------------------------------------- commands
 
 def ensure_watcher(pr: Project) -> str | None:
@@ -911,11 +1058,12 @@ def parse_opts(args: list[str], spec: dict[str, bool]) -> tuple[dict, list[str]]
 def cmd_spawn(args: list[str]) -> None:
     o, pos = parse_opts(args, {"role": True, "task": True, "task-file": True, "base": True,
                                "after": True, "lane": True, "force": False, "files": True,
-                               "fast": False, "full": False, "claude": False})
+                               "fast": False, "full": False, "claude": False,
+                               "fix": False})
     if len(pos) != 1:
         die("usage: hive spawn <slice> [--role worker|guard] [--task-file F | --task TEXT] "
             "[--files a,b] [--fast | --full] [--after S1,S2] [--lane NAME] [--base BRANCH] "
-            "[--claude] [--force]")
+            "[--claude] [--fix] [--force]")
     pr = Project.find()
     sid = slug(pos[0])
     role = o.get("role", "worker")
@@ -930,6 +1078,8 @@ def cmd_spawn(args: list[str]) -> None:
         st["lane"] = o["lane"]
     if "files" in o:
         st["files"] = sorted({f.strip() for f in o["files"].split(",") if f.strip()})
+    if o.get("fix"):
+        st["fix"] = True
     if o.get("fast") or o.get("full"):
         st["fast"] = bool(o.get("fast"))
         st.pop("fast_off", None)
@@ -956,6 +1106,13 @@ def cmd_spawn(args: list[str]) -> None:
         print(f"queued: {sid} ({reason})")
         sys.exit(EXIT_QUEUED)
 
+    # red main (Q22): a new slice starts only on a green main, unless it is the fix
+    if role == "worker" and not st.get("started_at") and not is_fix(pr, sid, st):
+        state, fails = ci_failures(pr)
+        if state == "red":
+            queue("main is red: " + "; ".join(ci_line(f) for f in fails) + ". Spawn the fix slice first (--fix)")
+        if state == "unknown":
+            print("hive: WARNING: cannot tell whether main is green (gh failed); starting anyway", file=sys.stderr)
     # dependencies: every slice it waits for must be merged
     waiting = [d for d in st.get("after", []) if pr.load(d).get("status") != "merged"]
     if waiting and not o.get("force"):
@@ -1231,11 +1388,18 @@ def cmd_status(args: list[str]) -> None:
             "preview": (st.get("preview") or {}).get("url", "-"),
             "note": st.get("queued_reason", ""),
         })
+    ci_state, fails = ci_failures(pr)
+    quarantine = quarantine_read(pr)
     if "--json" in args:
-        print(json.dumps({"project": pr.name, "queen": pr.queen(), "queen_live": pr.queen() in live,
+        print(json.dumps({"project": pr.name, "main": {"state": ci_state, "failures": fails},
+                          "queen": pr.queen(), "queen_live": pr.queen() in live,
                           "queen_inbox": inbox_count(pr), "quota_left": quota_remaining(),
-                          "slices": rows}, indent=2))
+                          "quarantine": quarantine, "slices": rows}, indent=2))
         return
+    print("main: " + {"red": "RED", "green": "green", "unknown": "unknown (gh failed)"}[ci_state]
+          + "".join(f"\n  {ci_line(f)}" for f in fails))
+    for x in quarantine:
+        print(quarantine_line(x))
     left = quota_remaining()
     q = pr.queen()
     qlive = bool(q and q in live)
@@ -1307,6 +1471,7 @@ def cmd_watch(args: list[str]) -> None:
     interval = int(o.get("interval", 60))
     print(f"hive watch: {pr.name} ({repo}), every {interval}s")
     while True:
+        open_fix_slices(pr)
         for sid, st in pr.slices().items():
             if st.get("preview") and preview_idle(pr, st):
                 preview_stop(pr, sid)
@@ -1919,7 +2084,8 @@ HELP = """hive: queen + workers + guard on Herdr
   hive status [--json]       slices, sessions, PRs, open questions, usage left
   hive spawn <slice> ...     start a worker (or --role guard) in the slice's worktree
                              (--files a,b: what it changes; --fast | --full: how it merges;
-                              --claude: run this guard on Claude once, no fast lane)
+                              --claude: run this guard on Claude once, no fast lane;
+                              --fix: a fix slice, which may start while main is red)
   hive set <slice> k=v ...   plan or correct a slice's state (after=a,b lane=x status=planned)
   hive ask "<question>"      worker/guard: send a question to the founder through the queen
   hive answer <slice> "<a>"  queen: send the founder's answer to the slice's session
@@ -1936,7 +2102,8 @@ HELP = """hive: queen + workers + guard on Herdr
   hive preview stop <s> | list
   hive screens <image> ...   guard: put screenshots on the screens branch, print Markdown links
   hive bug <slice> "<text>"  queen: record a bug the founder found, send the slice back to a worker
-  hive watch [--interval S]  tell the queen when a slice's PR is merged or closed
+  hive watch [--interval S]  tell the queen when a slice's PR is merged or closed, or main/nightly turns red
+  hive quarantine <test-id> --slice <fix-slice> [--days N]   record a flaky test for at most 7 days
   hive cleanup <slice>       after merge: stop its stack, remove worktree and branch
   hive quota                 Claude usage left (%)
   hive config                the merged settings and the files they come from
@@ -1962,6 +2129,7 @@ def main() -> None:
         "watch": cmd_watch, "cleanup": cmd_cleanup, "quota": cmd_quota, "config": cmd_config,
         "preview": cmd_preview, "screens": cmd_screens, "bug": cmd_bug, "inbox": cmd_inbox,
         "board": cmd_board, "merge": cmd_merge, "revert": cmd_revert, "doctor": cmd_doctor,
+        "quarantine": cmd_quarantine,
     }
     if cmd in ("help", "-h", "--help"):
         print(HELP)

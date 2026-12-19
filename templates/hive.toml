@@ -30,6 +30,10 @@ step = 100
 reserved = []            # port bases never handed out (preview slot ports are left out anyway)
 probe_offsets = [0]      # a base is free only if base+offset is free for each offset (e.g. [0, 1, 2] for 3 services)
 
+[ci]
+main_branch = ""         # no new slice starts while this branch's CI is red; empty = project.base
+nightly = []             # workflow names (e.g. ["nightly"]) whose latest run must be green too
+
 [quota]
 min_remaining = 15       # spawns queue when less Claude usage than this (%) is left
 
