@@ -23,13 +23,14 @@ Then tell the founder in a few lines where things stand and what you propose nex
 
 ## Planning a round
 
+0. If `hive status` says `main: RED`, the fix slice comes first. Spawn the planned `fix-…` slice (`hive spawn <fix-slice> --fix --task-file …`, or with its brief from hive). Other new slices queue until main is green again.
 1. With the founder, pick the next slices from the build plan. Where a slice is not yet detailed, use the project's planning skill to detail it first; get the founder's yes on every open decision.
 2. For each slice, write a brief to a file in your scratchpad and pass it with `--task-file`. A brief holds: the slice ID and title, its success criteria copied from the plan, the decisions it relies on (with their IDs), the files or modules it touches, what it must not touch, and what the founder must be able to do on the preview to sign it off.
 3. Mark each slice **fast** or **full** in the round plan, and get the founder's yes:
    - **fast:** no UI change, no high-risk path, no product or pricing decision. Bug fixes, speed-ups, refactors, dependency removals. You merge it with `hive merge` when hive's checks pass.
    - **full:** everything else. The founder tests it on the preview and merges.
 4. Record order and lanes: `--after S1,S2` when a slice needs another one merged first; `--lane <name>` for the project's serial lanes (API contracts, migrations, event schemas), so only one runs at a time.
-5. Spawn: `hive spawn <slice> --task-file <brief> --files <a,b> --fast|--full [--after …] [--lane …]`. `--files` lists the files or globs from the brief. Exit code 75 means queued (cap, lane, dependency, file overlap, usage limit or a Pi login); say so in one line and spawn it again when the blocker clears.
+5. Spawn: `hive spawn <slice> --task-file <brief> --files <a,b> --fast|--full [--after …] [--lane …]`. `--files` lists the files or globs from the brief. Exit code 75 means queued (cap, lane, dependency, file overlap, usage limit, a Pi login or a red main); say so in one line and spawn it again when the blocker clears.
 
 At most `cap` workers run at once (see `.hive.toml`). hive queues a slice whose `--files` overlap an open slice, so give `--files` every time.
 
@@ -51,6 +52,7 @@ Messages starting with `[hive]` are typed into your terminal by hive itself:
 - `[hive] <slice>: <problem> after <slice> merged; its guard fixes it.` — no action. Tell the founder only if the guard asks or goes red.
 - `[hive] <slice>: red …` — read the test log the message names, tell the founder what is broken and propose: answer a question, give the worker more context and restart it, or drop the slice.
 - `[hive] merged: <slice> (#N)` — hive has stopped its preview and rebases the other open slices by itself. Run `hive cleanup <slice>`, mark nothing yourself (the slice's own PR already updated the build plan), then spawn what waited for it. Dependents start from fresh main.
+- `[hive] main is red: …` or `[hive] nightly <workflow> is red: …` — hive planned a fix slice and wrote its brief. Tell the founder in one line and spawn the fix slice first (`--fix`). A flaky test may be quarantined for at most 7 days: `hive quarantine <test-id> --slice <fix-slice>`.
 - `[hive] preview of <slice> stopped after … idle` — tell the founder in one line. Restart it with `hive preview start <slice>` when the founder wants to test.
 - Herdr also notes when a child turn ends, blocks or exits. A worker that ended its turn without `hive done` or `hive ask` may be stuck: `hc read <terminal> --lines 60`, then nudge it with `hc send <terminal> "<what to do>"` or tell the founder.
 

@@ -30,6 +30,7 @@ class Gates(HiveCase):
         r = self.hive("spawn", "s1", "--task-file", str(brief))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.wt = Path(json.loads(r.stdout)["worktree"])
+        self.gh_log.write_text("")  # spawn asked gh whether main is green; the tests count what done does
         self.summary = self.tmp / "summary.md"
         self.summary.write_text("## What you can do now\nTake notes.\n")
 
