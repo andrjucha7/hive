@@ -20,7 +20,6 @@ import shutil
 import socket
 import subprocess
 import sys
-from types import SimpleNamespace
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +55,7 @@ DEFAULTS = {
 
 AGENTS = ("claude", "pi")
 PI_EXTENSION = HIVE_ROOT / "pi" / "hive-guard.ts"
+CLAUDE_SKILLS = "~/.claude/skills"
 # The guard reviews on another model family than the worker. [agents.guard] cmd = "claude"
 # turns this off; a Pi section without model or effort takes them from here.
 DEFAULT_GUARD = {"cmd": "pi", "model": "google-ai-ultra/gemini-4-neon", "effort": "high"}
@@ -297,13 +297,13 @@ def prompt_file(pr: Project, role: str) -> Path:
 
 # ---------------------------------------------------------------- agents
 
-def role_cfg(pr: Project, role: str) -> dict:
+def role_cfg(cfg_all: dict, role: str) -> dict:
     """The [agents.<role>] settings. A guard runs in Pi unless its section says cmd = "claude";
     a Pi guard takes the keys it does not set (model, effort) from DEFAULT_GUARD."""
-    cfg = dict(pr.cfg["agents"].get(role) or {})
+    cfg = dict(cfg_all["agents"].get(role) or {})
     if role == "guard" and cfg.get("cmd", "pi") == "pi":
         default = dict(DEFAULT_GUARD)
-        if pr.cfg["effort"].get(role):
+        if cfg_all["effort"].get(role):
             default.pop("effort")  # the older [effort] section still sets it
         return {**default, **cfg}
     return cfg
@@ -313,7 +313,7 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     """The agent that runs `role`, and why Pi is not ready (None when it is).
     The caller decides: a guard waits for the founder (`--claude` runs it on Claude once);
     a worker falls back to Claude."""
-    cfg = role_cfg(pr, role)
+    cfg = role_cfg(pr.cfg, role)
     cmd = cfg.get("cmd", "claude")
     if cmd not in AGENTS:
         die(f"agents.{role}.cmd is {cmd!r}; use one of: {', '.join(AGENTS)}")
@@ -331,11 +331,18 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     return {**cfg, "cmd": cmd}, None
 
 
+def skill_dirs(agent: dict) -> list[Path]:
+    """Where the agent reads skills: claude its own folder; pi the [agents.<role>] skills
+    folders, passed as --skill, which default to that same folder."""
+    dirs = agent.get("skills", [CLAUDE_SKILLS]) if agent["cmd"] == "pi" else [CLAUDE_SKILLS]
+    return [Path(d).expanduser() for d in dirs]
+
+
 def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> list[str]:
     """The command line that starts the role's session in its worktree."""
     prompt = prompt_file(pr, role)
     # Read from the config, not `agent`: a Pi role that fell back to Claude keeps its effort.
-    effort = role_cfg(pr, role).get("effort") or pr.cfg["effort"].get(role)
+    effort = role_cfg(pr.cfg, role).get("effort") or pr.cfg["effort"].get(role)
     if agent["cmd"] == "pi":
         prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
         model = agent["model"]
@@ -343,8 +350,7 @@ def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> lis
             model += f":{effort}"  # Pi's thinking level rides on the model: provider/id:high
         argv = ["pi", "--append-system-prompt", str(prompt), "--name", f"{role}-{sid}",
                 "--extension", str(PI_EXTENSION), "--model", model]
-        for d in agent.get("skills", ["~/.claude/skills"]):
-            p = Path(d).expanduser()
+        for p in skill_dirs(agent):
             if p.exists():
                 argv += ["--skill", str(p)]
         return argv + [first.replace("with /rev", "with the rev skill (/skill:rev)")]
@@ -1411,41 +1417,33 @@ def cmd_quota(args: list[str]) -> None:
 
 # ---------------------------------------------------------------- doctor
 
-# Where each CLI reads skills. Pi reads the folders in [agents.<role>] skills (see agent_argv).
-SKILL_DIRS = {"claude": ["~/.claude/skills"], "pi": ["~/.claude/skills"]}
-
-
-def role_agents(pr: Project | None) -> dict[str, dict]:
-    """The agent settings hive launches each role with: the queen always runs in claude,
-    workers and guards follow [agents.<role>] (role_cfg), so the guard defaults to pi."""
-    holder = pr or SimpleNamespace(cfg=DEFAULTS)
-    out = {"queen": {**(holder.cfg["agents"].get("queen") or {}), "cmd": "claude"}}
+def role_agents(cfg: dict) -> dict[str, dict]:
+    """The agent each role is launched with: the queen always in claude (cmd_queen),
+    workers and guards as [agents.<role>] says (role_cfg), so the guard defaults to pi."""
+    out = {"queen": {**(cfg["agents"].get("queen") or {}), "cmd": "claude"}}
     for role in ("worker", "guard"):
-        cfg = role_cfg(holder, role)
-        out[role] = {**cfg, "cmd": cfg.get("cmd", "claude")}
+        rc = role_cfg(cfg, role)
+        out[role] = {**rc, "cmd": rc.get("cmd", "claude")}
     return out
 
 
-def find_cli(name: str) -> str | None:
-    """The CLI's absolute path. hive starts CLIs without a shell, so shell aliases and
-    functions never count: only real files on PATH, ~/.local/bin and ~/.local/node/bin."""
-    dirs = os.environ.get("PATH", "").split(os.pathsep)
-    dirs += [str(Path(d).expanduser()) for d in ("~/.local/bin", "~/.local/node/bin")]
-    return shutil.which(name, path=os.pathsep.join(d for d in dirs if d))
+def probe(argv: list[str], timeout: int, last: bool = False, **kw) -> tuple[bool, str]:
+    """Run a check command: did it exit 0, and its first (or last) output line or why it could not run."""
+    try:
+        res = run(argv, check=False, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, type(e).__name__
+    lines = (res.stdout or res.stderr or "").strip().splitlines()
+    return res.returncode == 0, (lines[-1 if last else 0] if lines else "no output")
 
 
 def doctor_version() -> tuple[str, str]:
     """The install's git describe, and how far it is behind origin/main (skipped offline)."""
-    describe = git("describe", "--tags", "--always", "--dirty", cwd=HIVE_ROOT, check=False)
-    head = git("rev-parse", "--short", "HEAD", cwd=HIVE_ROOT, check=False)
-    if not head:
+    label = git("describe", "--tags", "--always", "--dirty", "--long", cwd=HIVE_ROOT, check=False)
+    if not label:
         return "warn", f"version: {HIVE_ROOT} is not a git checkout"
-    label = describe if head in describe else f"{describe} ({head})"
-    try:
-        fetched = run(["git", "fetch", "--quiet", "origin", "main"], cwd=HIVE_ROOT, check=False, timeout=20,
-                      env=dict(os.environ, GIT_TERMINAL_PROMPT="0")).returncode == 0
-    except subprocess.TimeoutExpired:
-        fetched = False
+    fetched, _ = probe(["git", "fetch", "--quiet", "origin", "main"], 20, cwd=HIVE_ROOT,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if not fetched:
         return "warn", f"version {label}: could not reach origin, drift not checked"
     behind = git("rev-list", "--count", "HEAD..origin/main", cwd=HIVE_ROOT, check=False) or "0"
@@ -1467,16 +1465,53 @@ def doctor_project() -> tuple[Project | None, tuple[str, str] | None]:
         return None, ("fail", f"project: .hive.toml does not parse ({e})")
 
 
+def doctor_clis(pr: Project | None, agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each CLI by absolute path on PATH, the way hive launches it (shell aliases never count),
+    with its version; for a pi role, whether its model is ready (agent_for)."""
+    checks = []
+    by_cli: dict[str, list[str]] = {}
+    for role, agent in agents.items():
+        by_cli.setdefault(agent["cmd"], []).append(role)
+    for cli, roles in by_cli.items():
+        path = shutil.which(cli)
+        if not path:
+            checks.append(("fail", f"cli {cli} ({', '.join(roles)}): not found on PATH (shell aliases don't count)"))
+            continue
+        ok, ver = probe([path, "--version"], 20)
+        checks.append(("ok" if ok else "warn", f"cli {cli} ({', '.join(roles)}): {path} {ver}"))
+    for role, agent in agents.items():
+        if agent["cmd"] == "pi" and pr and shutil.which("pi"):
+            _, not_ready = agent_for(pr, role)
+            if not_ready:
+                then = "waits for you" if role == "guard" else "falls back to claude"
+                checks.append(("warn", f"{role}: {not_ready}; the {role} {then}"))
+    return checks
+
+
+def doctor_skills(agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each skill in [agents.<role>] needs_skills has a readable SKILL.md where the role's agent looks."""
+    checks = []
+    for role, agent in agents.items():
+        dirs = skill_dirs(agent)
+        for name in agent.get("needs_skills") or []:
+            found = next((f for f in (d / name / "SKILL.md" for d in dirs)
+                          if f.is_file() and os.access(f, os.R_OK)), None)
+            where = found or f"no readable SKILL.md in {', '.join(str(d) for d in dirs)}"
+            checks.append(("ok" if found else "fail", f"skill {name} ({role}, {agent['cmd']}): {where}"))
+    return checks
+
+
 def test_program(cmd: str, cwd: Path) -> str | None:
-    """The program a shell command starts (after VAR=value prefixes), or None when it resolves
-    in bash there: a file, a builtin or a program on PATH."""
+    """The program a test command starts (after VAR=value prefixes) when bash cannot find it
+    there as a file, builtin or program on PATH; None when it resolves or the command is too
+    shell-shaped to tell (subshells, quoting shlex cannot read)."""
     try:
         words = [w for w in shlex.split(cmd) if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)]
     except ValueError:
-        return None  # let bash judge quoting it can parse and shlex cannot
-    if not words:
         return None
-    ok = run(["bash", "-c", 'command -v -- "$1"', "_", words[0]], cwd=cwd, check=False).returncode == 0
+    if not words or not re.fullmatch(r"[\w./+-]+", words[0]):
+        return None
+    ok, _ = probe(["bash", "-c", 'command -v -- "$1"', "_", words[0]], 10, cwd=cwd)
     return None if ok else words[0]
 
 
@@ -1485,58 +1520,20 @@ def doctor_checks() -> list[tuple[str, str]]:
     pr, why = doctor_project()
     if why:
         checks.append(why)
-    agents = role_agents(pr)
-    by_cli: dict[str, list[str]] = {}
+    agents = role_agents(pr.cfg if pr else DEFAULTS)
     for role, agent in agents.items():
         if agent["cmd"] not in AGENTS:
             checks.append(("fail", f"agents.{role}.cmd is {agent['cmd']!r}; use one of: {', '.join(AGENTS)}"))
-        else:
-            by_cli.setdefault(agent["cmd"], []).append(role)
-    for cli, roles in by_cli.items():
-        path = find_cli(cli)
-        if not path:
-            checks.append(("fail", f"cli {cli} ({', '.join(roles)}): not found on PATH, ~/.local/bin "
-                                   "or ~/.local/node/bin (shell aliases don't count)"))
-            continue
-        try:
-            res = run([path, "--version"], check=False, timeout=20)
-            ver = ((res.stdout or res.stderr or "").strip().splitlines() or ["no version"])[0]
-            status = "ok" if res.returncode == 0 else "warn"
-        except (OSError, subprocess.TimeoutExpired) as e:
-            ver, status = f"--version failed ({type(e).__name__})", "warn"
-        checks.append((status, f"cli {cli} ({', '.join(roles)}): {path} {ver}"))
-        if cli == "pi" and pr:
-            for role in roles:
-                agent, not_ready = agent_for(pr, role)
-                if not_ready:
-                    then = "waits for you" if role == "guard" else "falls back to claude"
-                    checks.append(("warn", f"{role}: {not_ready}; the {role} {then}"))
-    for role, agent in agents.items():
-        if agent["cmd"] not in AGENTS:
-            continue
-        dirs = [Path(d).expanduser() for d in
-                (agent.get("skills") if agent["cmd"] == "pi" and agent.get("skills") else SKILL_DIRS[agent["cmd"]])]
-        for name in agent.get("needs_skills") or []:
-            found = next((f for f in (d / name / "SKILL.md" for d in dirs)
-                          if f.is_file() and os.access(f, os.R_OK)), None)
-            if found:
-                checks.append(("ok", f"skill {name} ({role}, {agent['cmd']}): {found}"))
-            else:
-                checks.append(("fail", f"skill {name} ({role}, {agent['cmd']}): no readable SKILL.md in "
-                                       f"{', '.join(str(d) for d in dirs)}"))
-    try:
-        res = run(["gh", "auth", "status"], check=False, timeout=30)
-        gh_ok, gh_why = res.returncode == 0, (res.stderr or res.stdout or "").strip().splitlines()[-1:]
-    except (OSError, subprocess.TimeoutExpired) as e:
-        gh_ok, gh_why = False, [type(e).__name__]
+    agents = {r: a for r, a in agents.items() if a["cmd"] in AGENTS}
+    checks += doctor_clis(pr, agents) + doctor_skills(agents)
+    gh_ok, gh_why = probe(["gh", "auth", "status"], 30, last=True)
     checks.append(("ok", "gh auth: signed in") if gh_ok else
-                  ("fail", f"gh auth: not signed in ({gh_why[0] if gh_why else 'no output'}); run gh auth login"))
+                  ("fail", f"gh auth: not signed in ({gh_why}); run gh auth login"))
     if pr:
         test = pr.cfg["commands"].get("test")
-        missing = test_program(test, pr.main) if test else None
         if not test:
             checks.append(("fail", "test command: [commands] test is empty in .hive.toml"))
-        elif missing:
+        elif missing := test_program(test, pr.main):
             checks.append(("fail", f"test command: {test} ({missing} not found)"))
         else:
             checks.append(("ok", f"test command: {test}"))

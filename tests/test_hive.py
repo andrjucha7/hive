@@ -74,9 +74,9 @@ class HiveCase(unittest.TestCase):
         sh("git add .hive.toml README && git commit -qm init && git remote add origin "
            f"{self.origin} && git push -q origin main", self.main, self.env)
 
-    def hive(self, *args, env=None, stdin=None, cwd=None):
+    def hive(self, *args, env=None, stdin=None, cwd=None, exe=HIVE):
         e = dict(self.env, **(env or {}))
-        return subprocess.run([str(HIVE), *args], cwd=cwd or self.main, env=e, text=True,
+        return subprocess.run([str(exe), *args], cwd=cwd or self.main, env=e, text=True,
                               capture_output=True, input="" if stdin is None else stdin)  # never wait on stdin
 
     def state(self, sid):
@@ -723,7 +723,6 @@ class Doctor(HiveCase):
         body = f'case "$1" in --version) echo "{version}" ;; auth) exit 0 ;; esac\n'
         f.write_text("#!/bin/sh\n" + body)
         f.chmod(0o755)
-        return f
 
     def skill(self, folder, name):
         d = self.fake_home / folder / name
@@ -733,13 +732,12 @@ class Doctor(HiveCase):
     def roles(self, text):
         (self.main / ".hive.toml").write_text(self.TOML + textwrap.dedent(text))
 
-    def doctor(self, env=None):
+    def doctor(self):
         # keep the machine's real agent CLIs out of sight: only the stubs in self.bin count
         path = [d for d in self.env["PATH"].split(os.pathsep) if d == str(self.bin)
                 or not any((Path(d) / c).exists() for c in ("claude", "pi"))]
-        e = dict(self.env, HOME=str(self.fake_home), PATH=os.pathsep.join(path), **(env or {}))
-        return subprocess.run([str(self.src / "bin" / "hive"), "doctor"], cwd=self.main, env=e,
-                              text=True, capture_output=True, input="")
+        return self.hive("doctor", exe=self.src / "bin" / "hive",
+                         env={"HOME": str(self.fake_home), "PATH": os.pathsep.join(path)})
 
     def line(self, out, needle):
         hits = [l for l in out.splitlines() if needle in l]
@@ -752,6 +750,8 @@ class Doctor(HiveCase):
         for l in r.stdout.strip().splitlines():
             self.assertRegex(l, r"^(ok|warn|fail) ")
         self.assertNotIn("fail ", r.stdout)
+        self.assertTrue(self.line(r.stdout, "gh auth").startswith("ok "))
+        self.assertTrue(self.line(r.stdout, "test command").startswith("ok "))
 
     def test_version_is_the_installs_git_describe(self):
         r = self.doctor()
@@ -807,14 +807,13 @@ class Doctor(HiveCase):
         self.assertIn("guard", self.line(r.stdout, "cli claude"))
         self.assertIn("worker", self.line(r.stdout, "cli pi"))
 
-    def test_cli_found_in_local_bin_folders_outside_path(self):
+    def test_cli_off_path_does_not_count(self):
+        # hive starts CLIs through PATH, so one that only sits in ~/.local/node/bin cannot run
         (self.bin / "pi").rename(self.tmp / "pi.off")
         self.cli("pi", "pi 0.31", where=self.fake_home / ".local/node/bin")
         r = self.doctor()
-        l = self.line(r.stdout, "cli pi")
-        self.assertIn(str(self.fake_home / ".local/node/bin/pi"), l)
-        self.assertIn("pi 0.31", l)
-        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(self.line(r.stdout, "cli pi").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
 
     def test_missing_cli_is_red_and_exits_non_zero(self):
         (self.bin / "pi").rename(self.tmp / "pi.off")
@@ -892,12 +891,6 @@ class Doctor(HiveCase):
         r = self.doctor()
         self.assertTrue(self.line(r.stdout, "gh auth").startswith("fail "))
         self.assertNotEqual(r.returncode, 0)
-
-    def test_gh_signed_in_is_ok(self):
-        self.assertTrue(self.line(self.doctor().stdout, "gh auth").startswith("ok "))
-
-    def test_test_command_is_ok_when_it_resolves(self):
-        self.assertTrue(self.line(self.doctor().stdout, "test command").startswith("ok "))
 
     def test_missing_test_command_fails(self):
         (self.main / ".hive.toml").write_text(self.TOML.replace('test = "test ! -e RED"', 'test = ""'))

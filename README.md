@@ -107,7 +107,7 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive config                the merged settings and their files
     hive doctor                check this machine: ok/warn/fail per check, non-zero exit on a fail
 
-`hive doctor` prints hive's version (git describe of the install) and warns when it is behind `origin/main`; it finds the CLI each role runs in (the queen in claude; workers and guards as `[agents.<role>] cmd` says, the guard in pi by default) on PATH, `~/.local/bin` or `~/.local/node/bin`, never through a shell alias, prints its version and, for pi, whether its model is ready; it checks each skill named in `[agents.<role>] needs_skills` (for example `[agents.queen] needs_skills = ["hive"]`) has a readable `SKILL.md` where that CLI looks (`~/.claude/skills` for claude; `[agents.<role>] skills`, else `~/.claude/skills`, for pi); and it checks `gh auth status` and that `[commands] test` is set and its program exists.
+`hive doctor` prints hive's version (git describe of the install) and warns when it is behind `origin/main`; it finds the CLI each role runs in (the queen in claude; workers and guards as `[agents.<role>] cmd` says, the guard in pi by default) by absolute path on PATH, the way hive starts it (never through a shell alias), prints its version and, for pi, whether its model is ready; it checks each skill named in `[agents.<role>] needs_skills` (for example `[agents.queen] needs_skills = ["hive"]`) has a readable `SKILL.md` where that CLI looks (`~/.claude/skills` for claude; `[agents.<role>] skills`, else `~/.claude/skills`, for pi); and it checks `gh auth status` and that `[commands] test` is set and its program exists.
 
 ## Setup
 
