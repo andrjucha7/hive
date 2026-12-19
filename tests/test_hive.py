@@ -734,7 +734,10 @@ class Doctor(HiveCase):
         (self.main / ".hive.toml").write_text(self.TOML + textwrap.dedent(text))
 
     def doctor(self, env=None):
-        e = dict(self.env, HOME=str(self.fake_home), **(env or {}))
+        # keep the machine's real agent CLIs out of sight: only the stubs in self.bin count
+        path = [d for d in self.env["PATH"].split(os.pathsep) if d == str(self.bin)
+                or not any((Path(d) / c).exists() for c in ("claude", "pi"))]
+        e = dict(self.env, HOME=str(self.fake_home), PATH=os.pathsep.join(path), **(env or {}))
         return subprocess.run([str(self.src / "bin" / "hive"), "doctor"], cwd=self.main, env=e,
                               text=True, capture_output=True, input="")
 
@@ -815,8 +818,6 @@ class Doctor(HiveCase):
 
     def test_missing_cli_is_red_and_exits_non_zero(self):
         (self.bin / "pi").rename(self.tmp / "pi.off")
-        if shutil.which("pi", path=self.env["PATH"]):
-            self.skipTest("a real pi is on PATH")
         r = self.doctor()
         l = self.line(r.stdout, "cli pi")
         self.assertTrue(l.startswith("fail "), l)
