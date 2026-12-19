@@ -18,7 +18,7 @@ flowchart TD
     H -->|"S1 bug: …"| W1
     M --> WA
     WA -->|merged| Q
-    WA -->|rebase open slices; guard only on conflict or red tests| G2[Guard S2]
+    WA -->|rebase the next PR to merge; guard only on conflict or red tests| G2[Guard S2]
     Q -->|hive cleanup, start what waited| W2
 ```
 

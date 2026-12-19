@@ -308,3 +308,126 @@ class AiCredit(HiveCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeOrder(HiveCase):
+    """After a merge hive rebases only the next PR to merge; the others wait until they are next."""
+    TOML = HiveCase.TOML + '[agents.guard]\ncmd = "claude"\n'
+
+    def setUp(self):
+        super().setUp()
+        self.gh_log = self.tmp / "gh.log"
+        self.gh_log.write_text("")
+        self.view = self.tmp / "view.json"
+        self.view.write_text("{}")
+        (self.bin / "gh").write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "$@" >> {self.gh_log}
+            case "$1 $2" in
+              "pr view") cat {self.view} ;;
+              "pr merge") exit 0 ;;
+            esac
+        """))
+        (self.bin / "gh").chmod(0o755)
+        self.put("s1", status="merged", after_merge=True, pr=1)
+        self.wts = {}
+        # b's PR is older (#4) than a's (#5): b merges first
+        for sid, number in (("a", 5), ("b", 4)):
+            self.wts[sid] = self.tmp / f"wt-{sid}"
+            sh(["git", "worktree", "add", "-q", "-b", f"hive/{sid}", str(self.wts[sid]), "origin/main"], self.main)
+            commit(self.wts[sid], f"{sid}.txt", f"{sid}\n", f"hive/{sid}")
+            self.put(sid, status="pr-open", pr=number, branch=f"hive/{sid}", base="main",
+                     worktree=str(self.wts[sid]))
+
+    def put(self, sid, **st):
+        d = self.home / "state/demo/slices" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "state.json").write_text(json.dumps({"slice": sid, **st}))
+
+    def remote_files(self, branch):
+        return sh(["git", "ls-tree", "-r", "--name-only", branch], self.origin).stdout.split()
+
+    def events(self):
+        return (self.home / "state/demo/events.log").read_text()
+
+    def test_a_merge_rebases_only_the_next_pr(self):
+        commit(self.main, "other.txt", "from s1\n", "main")
+        r = self.hive("watch", "--once")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("other.txt", self.remote_files("hive/b"))
+        self.assertNotIn("other.txt", self.remote_files("hive/a"))  # left alone: its CI keeps running
+        self.assertIn("b: rebase after s1: clean", self.events())
+        self.assertNotIn("a: rebase after", self.events())
+        self.assertNotIn("after_merge", self.state("s1"))
+
+    def test_a_slice_with_an_open_question_or_bug_is_not_next(self):
+        for flag in ({"question": True}, {"bugs_open": True}):
+            with self.subTest(flag=flag):
+                self.put("b", **{**self.state("b"), **flag})
+                r = self.hive("status")
+                self.assertIn("next to merge: a (#5)", r.stdout)
+        commit(self.main, "other.txt", "from s1\n", "main")
+        self.hive("watch", "--once")
+        self.assertIn("other.txt", self.remote_files("hive/a"))
+        self.assertNotIn("other.txt", self.remote_files("hive/b"))
+
+    def test_status_shows_the_next_pr(self):
+        r = self.hive("status")
+        self.assertIn("next to merge: b (#4)", r.stdout)
+        data = json.loads(self.hive("status", "--json").stdout)
+        self.assertEqual(data["next_merge"], {"slice": "b", "pr": 4})
+        self.put("b", **{**self.state("b"), "status": "building"})
+        self.put("a", **{**self.state("a"), "status": "reviewed"})
+        self.assertIn("next to merge: a (#5)", self.hive("status").stdout)
+
+    def test_a_conflict_on_the_next_pr_starts_its_guard(self):
+        commit(self.main, "b.txt", "main wrote this\n", "main")
+        self.hive("watch", "--once")
+        self.assertEqual(self.state("b")["rebase"], "conflict")
+        self.assertNotIn("rebase", self.state("a"))
+        self.assertIn("Another slice merged and the rebase on main conflicts", self.hc_log.read_text())
+
+    def merge_view(self, sid, checks=()):
+        head = sh(["git", "rev-parse", "HEAD"], self.wts[sid]).stdout.strip()
+        self.view.write_text(json.dumps({
+            "number": self.state(sid)["pr"], "url": "u", "title": sid, "state": "OPEN", "isDraft": False,
+            "mergeable": "MERGEABLE", "headRefOid": head, "files": [{"path": f"{sid}.txt"}],
+            "statusCheckRollup": list(checks), "additions": 1, "deletions": 0, "changedFiles": 1}))
+        self.put(sid, **{**self.state(sid), "fast": True, "open_hm": 0, "reviewed_by": "pi:x",
+                         "last_test": "pass"})
+
+    def test_merge_rebases_a_pr_that_is_behind_main_first(self):
+        commit(self.main, "other.txt", "from s1\n", "main")
+        self.merge_view("b")
+        r = self.hive("merge", "b", env={"HIVE_ROLE": "queen"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("other.txt", self.remote_files("hive/b"))
+        new = sh(["git", "rev-parse", "hive/b"], self.origin).stdout.strip()
+        self.assertIn(f"pr merge 4 -R me/demo --squash --match-head-commit {new}", self.gh_log.read_text())
+        self.assertEqual(self.state("b")["status"], "merged")
+
+    def test_merge_after_a_rebase_waits_for_ci(self):
+        commit(self.main, "other.txt", "from s1\n", "main")
+        self.merge_view("b", checks=[{"name": "ci", "conclusion": "SUCCESS"}])
+        r = self.hive("merge", "b", env={"HIVE_ROLE": "queen"})
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("CI runs again", r.stdout)
+        self.assertIn("other.txt", self.remote_files("hive/b"))
+        self.assertNotIn("pr merge", self.gh_log.read_text())
+        self.assertEqual(self.state("b")["status"], "pr-open")
+
+    def test_merge_of_a_pr_that_conflicts_with_main_starts_its_guard(self):
+        commit(self.main, "b.txt", "main wrote this\n", "main")
+        self.merge_view("b")
+        r = self.hive("merge", "b", env={"HIVE_ROLE": "queen"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("pr merge", self.gh_log.read_text())
+        self.assertEqual(self.state("b")["rebase"], "conflict")
+        self.assertIn("Another slice merged and the rebase on main conflicts", self.hc_log.read_text())
+
+    def test_merge_of_a_current_pr_does_not_push(self):
+        self.merge_view("b")
+        before = sh(["git", "rev-parse", "hive/b"], self.origin).stdout.strip()
+        r = self.hive("merge", "b", env={"HIVE_ROLE": "queen"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"--match-head-commit {before}", self.gh_log.read_text())

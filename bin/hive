@@ -649,10 +649,12 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     wt = Path(st.get("worktree", ""))
     if not wt.exists():
         return "no-worktree"
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
-        return "dirty"
     base = st.get("base", pr.base)
     run(["git", "fetch", "-q", "origin", base], cwd=wt, check=False)
+    if run(["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"], cwd=wt, check=False).returncode == 0:
+        return "current"
+    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
+        return "dirty"
     before = git("rev-parse", "HEAD", cwd=wt)
     if run(["git", "rebase", f"origin/{base}"], cwd=wt, check=False).returncode != 0:
         run(["git", "rebase", "--abort"], cwd=wt, check=False)
@@ -670,27 +672,49 @@ REBASE_NOTE = {"conflict": "the rebase on main conflicts", "red": "the tests fai
                "push-failed": "the push after the rebase failed"}
 
 
+def merge_order(pr: Project) -> list[str]:
+    """The ready slices in the order they merge: a PR on the project's base, status pr-open or
+    reviewed, no open question or bug; the oldest PR (lowest number) first, then slice order."""
+    ready = [(sid, st) for sid, st in pr.slices().items()
+             if st.get("status") in ("pr-open", "reviewed") and st.get("pr")
+             and st.get("base", pr.base) == pr.base
+             and not st.get("question") and not st.get("bugs_open")]
+    order = {sid: i for i, sid in enumerate(pr.slices())}
+    ready.sort(key=lambda x: (int(x[1]["pr"]) if str(x[1]["pr"]).isdigit() else 1 << 30, order[x[0]]))
+    return [sid for sid, _ in ready]
+
+
+def rebase_trouble(pr: Project, sid: str, result: str, why: str) -> None:
+    """A rebase hive could not finish: note it on the slice; a conflict or red tests start its guard."""
+    st = pr.load(sid)
+    st["rebase"] = result
+    pr.save(sid, st)
+    if result in ("conflict", "red"):
+        res = run([str(Path(__file__).resolve()), "spawn", sid, "--role", "guard"], check=False,
+                  env=dict(os.environ, HIVE_MAIN=str(pr.main)))
+        started = "its guard fixes it" if res.returncode == 0 else "its guard is queued"
+    else:
+        started = "look at it"
+    notify_queen(pr, f"[hive] {sid}: {REBASE_NOTE[result]} {why}; {started}.")
+
+
 def after_merge(pr: Project, sid: str) -> None:
-    """Once per merged slice: rebase every open slice that no session is working on. A clean
-    rebase is pushed by this script; a conflict or red tests start the slice's guard."""
-    live = live_terminals()
-    for osid, ost in pr.slices().items():
-        if osid == sid or ost.get("status") not in ("pr-open", "reviewed") or ost.get("terminal") in live:
-            continue
-        result = rebase_one(pr, osid, ost)
-        pr.log(f"{osid}: rebase after {sid}: {result}")
-        if result in ("clean", "current", "no-worktree"):
-            continue
-        ost = pr.load(osid)
-        ost["rebase"] = result
-        pr.save(osid, ost)
-        if result in ("conflict", "red"):
-            res = run([str(Path(__file__).resolve()), "spawn", osid, "--role", "guard"], check=False,
-                      env=dict(os.environ, HIVE_MAIN=str(pr.main)))
-            started = "its guard fixes it" if res.returncode == 0 else "its guard is queued"
-        else:
-            started = "look at it"
-        notify_queen(pr, f"[hive] {osid}: {REBASE_NOTE[result]} after {sid} merged; {started}.")
+    """Once per merged slice: rebase only the next slice to merge (see merge_order), so CI restarts
+    on that one PR and not on every open one. A clean rebase is pushed by this script; a conflict
+    or red tests start the slice's guard. The other open slices wait until they are next."""
+    nxt = next((s for s in merge_order(pr) if s != sid), None)
+    nst = pr.load(nxt) if nxt else {}
+    if not nxt:
+        pr.log(f"after {sid}: no slice is ready to merge next")
+    elif nst.get("rebase") in ("conflict", "red"):
+        pr.log(f"{nxt}: next to merge; its guard is already fixing a rebase")
+    elif nst.get("terminal") in live_terminals():
+        pr.log(f"{nxt}: next to merge; a session is working on it, so hive does not rebase it")
+    else:
+        result = rebase_one(pr, nxt, nst)
+        pr.log(f"{nxt}: rebase after {sid}: {result}")
+        if result not in ("clean", "current", "no-worktree"):
+            rebase_trouble(pr, nxt, result, f"after {sid} merged")
     st = pr.load(sid)
     st.pop("after_merge", None)
     pr.save(sid, st)
@@ -751,8 +775,27 @@ def cmd_merge(args: list[str]) -> None:
         pr.save(sid, st)
         print(f"{sid} needs the founder's sign-off: {st['fast_off']}. Give the founder the full report.")
         sys.exit(3)
+    oid = info.get("headRefOid")
+    wt = Path(st.get("worktree") or "/nonexistent")
+    if oid and wt.exists() and git("rev-parse", "HEAD", cwd=wt, check=False) == oid:
+        # a PR behind its base is rebased first (repos that want branches up to date refuse it)
+        result = rebase_one(pr, sid, st)
+        pr.log(f"{sid}: rebase before merge: {result}")
+        if result not in ("clean", "current"):
+            rebase_trouble(pr, sid, result, "before its merge")
+            die(f"{sid} is behind {st.get('base', pr.base)} and {REBASE_NOTE[result]}; not merged")
+        if result == "clean":
+            oid = git("rev-parse", "HEAD", cwd=wt)
+            st = pr.load(sid)
+            if pr.cfg["commands"].get("test"):
+                st["last_test"] = f"pass {now()} (rebase before merge)"
+                pr.save(sid, st)
+            if info.get("statusCheckRollup"):
+                print(f"{sid} was behind {st.get('base', pr.base)}: hive rebased it, the tests are green and it is "
+                      f"pushed. CI runs again on #{st['pr']}; run `hive merge {sid}` once it is green.")
+                sys.exit(4)
     # --match-head-commit: merge the head hive just checked, not a commit pushed since
-    head = ["--match-head-commit", info["headRefOid"]] if info.get("headRefOid") else []
+    head = ["--match-head-commit", oid] if oid else []
     res = run(["gh", "pr", "merge", str(st["pr"]), "-R", pr.repo_slug(), "--squash", *head], check=False)
     if res.returncode != 0:
         die(f"the merge of #{st['pr']} failed: {(res.stderr or res.stdout).strip()}")
@@ -762,7 +805,7 @@ def cmd_merge(args: list[str]) -> None:
     preview_stop(pr, sid)
     pr.log(f"{sid}: fast-lane merge of #{st['pr']}")
     print(f"Merged {sid} (#{st['pr']}): {info.get('title', '')}. Undo: hive revert {sid}")
-    print(f"Next: hive cleanup {sid}, then spawn what waited for it. The watcher rebases the open slices.")
+    print(f"Next: hive cleanup {sid}, then spawn what waited for it. The watcher rebases the next PR to merge.")
 
 
 def cmd_revert(args: list[str]) -> None:
@@ -1231,10 +1274,12 @@ def cmd_status(args: list[str]) -> None:
             "preview": (st.get("preview") or {}).get("url", "-"),
             "note": st.get("queued_reason", ""),
         })
+    nxt = next(iter(merge_order(pr)), None)
+    nxt = {"slice": nxt, "pr": pr.load(nxt).get("pr")} if nxt else None
     if "--json" in args:
         print(json.dumps({"project": pr.name, "queen": pr.queen(), "queen_live": pr.queen() in live,
                           "queen_inbox": inbox_count(pr), "quota_left": quota_remaining(),
-                          "slices": rows}, indent=2))
+                          "next_merge": nxt, "slices": rows}, indent=2))
         return
     left = quota_remaining()
     q = pr.queen()
@@ -1253,6 +1298,8 @@ def cmd_status(args: list[str]) -> None:
     print("  ".join(c.ljust(widths[c]) for c in cols))
     for r in rows:
         print("  ".join(str(r[c]).ljust(widths[c]) for c in cols))
+    if nxt:
+        print(f"next to merge: {nxt['slice']} (#{nxt['pr']}); after each merge hive rebases only this PR")
 
 
 def cmd_report(args: list[str]) -> None:
@@ -1916,7 +1963,7 @@ HELP = """hive: queen + workers + guard on Herdr
   hive queen --here          queen resumed without hive: send hive's messages to this terminal
   hive inbox [--keep]        queen: messages missed while her terminal was gone (then emptied)
   hive init                  write a .hive.toml template into this repo
-  hive status [--json]       slices, sessions, PRs, open questions, usage left
+  hive status [--json]       slices, sessions, PRs, open questions, usage left, next PR to merge
   hive spawn <slice> ...     start a worker (or --role guard) in the slice's worktree
                              (--files a,b: what it changes; --fast | --full: how it merges;
                               --claude: run this guard on Claude once, no fast lane)

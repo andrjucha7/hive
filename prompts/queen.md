@@ -47,10 +47,12 @@ Messages starting with `[hive]` are typed into your terminal by hive itself:
 - `[hive] <slice>: pr-open (guard finished)` — on the fast lane, run `hive merge <slice>`:
   - Exit 0: give the founder the one line it prints (`Merged … Undo: hive revert <slice>`). Then do what "merged" below says.
   - Exit 3: a check failed, so the slice needs sign-off. Give the founder the short report (see "Sign-off") with the reason in one line.
+  - Exit 4: the PR was behind main, so hive rebased it, ran the tests and pushed it. CI runs again; run `hive merge <slice>` once it is green.
+  - Other non-zero exit after a rebase before the merge: the rebase conflicts or the tests are red; hive started the slice's guard (see below).
   On the full lane, give the founder the short report. If the guard listed findings for the founder, ask about each.
-- `[hive] <slice>: <problem> after <slice> merged; its guard fixes it.` — no action. Tell the founder only if the guard asks or goes red.
+- `[hive] <slice>: <problem> after <slice> merged; its guard fixes it.` (or `… before its merge; …`) — no action. Tell the founder only if the guard asks or goes red.
 - `[hive] <slice>: red …` — read the test log the message names, tell the founder what is broken and propose: answer a question, give the worker more context and restart it, or drop the slice.
-- `[hive] merged: <slice> (#N)` — hive has stopped its preview and rebases the other open slices by itself. Run `hive cleanup <slice>`, mark nothing yourself (the slice's own PR already updated the build plan), then spawn what waited for it. Dependents start from fresh main.
+- `[hive] merged: <slice> (#N)` — hive has stopped its preview and rebases only the next PR to merge (`hive status` names it) by itself; the other open PRs wait until they are next, so their CI is not restarted. Run `hive cleanup <slice>`, mark nothing yourself (the slice's own PR already updated the build plan), then spawn what waited for it. Dependents start from fresh main.
 - `[hive] preview of <slice> stopped after … idle` — tell the founder in one line. Restart it with `hive preview start <slice>` when the founder wants to test.
 - Herdr also notes when a child turn ends, blocks or exits. A worker that ended its turn without `hive done` or `hive ask` may be stuck: `hc read <terminal> --lines 60`, then nudge it with `hc send <terminal> "<what to do>"` or tell the founder.
 
