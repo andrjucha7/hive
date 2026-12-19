@@ -13,7 +13,7 @@ How a round flows, with the gates that hold it together: [docs/flow.md](docs/flo
 | **queen** | the terminal tab you run `hive` in, main checkout | plans the round with you, writes briefs, spawns workers and guards, sums up questions for you, gives you the short report before every full-lane merge, merges fast-lane slices with `hive merge`, sends your bugs back | edits project code (unless you tell it to), pushes, `gh pr merge` |
 | **worker** | own tab, own worktree `~/.hive/worktrees/<project>/<slice>`, branch `hive/<slice>` | builds the slice test-first, marks it done in the build plan, writes the summary with the "Try it" steps, `hive done --summary` (hive tests, pushes and opens the PR) | pushes, opens PRs, merges |
 | **guard** | replaces the worker in the same worktree; runs in Pi on a second model by default | rebases, reviews, scores each finding (H/M/L and confidence), starts the preview, follows "Try it" in a browser and takes screenshots, `hive done --summary --report --open-hm` (hive tests, pushes and puts the report in the PR body) | pushes, merges |
-| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; after a merge rebases the other open slices (a script; a guard only on a conflict or red tests); stops previews at merge, close or after `idle_hours` | — |
+| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; after a merge rebases only the next PR to merge (a script; a guard only on a conflict or red tests); stops previews at merge, close or after `idle_hours` | — |
 
 ## The flow
 
@@ -23,9 +23,9 @@ How a round flows, with the gates that hold it together: [docs/flow.md](docs/flo
 3. A worker with a question runs `hive ask`. The full question goes to a file; the queen's tab gets only its path. The queen checks the decision record and the board, then gives you a summary of 3–8 sentences (issue, options, recommendation, confidence). Your answer goes back with `hive answer`. The worker keeps going on everything the answer does not block.
 4. A worker cannot finish while the test command is red (stop hook). After `max_red_stops` red tries it may stop and the queen tells you.
 5. Worker done → the queen spawns the guard → the guard checks the "Try it" steps on the slice's preview, puts the screenshots on the `hive-screens` branch and writes the full report, which `hive done` puts in the PR → the queen runs `hive report <slice>` and gives you the short report (about 25 lines): the preview URL, **What you can do now**, **Try it**, **What you can't click**, **Review in short**. The full report with screenshots is the PR description.
-6. **Fast lane:** the queen runs `hive merge <slice>`. It squash-merges only when all checks pass: no `high_risk` or `ui_paths` file, a review on Pi (not the Claude fallback), green CI (or a green local test run when the repo has no CI), no open H/M findings, no conflict. You get one line: `Merged S4 (#12): … Undo: hive revert S4`. If a check fails, the slice goes to step 7.
+6. **Fast lane:** the queen runs `hive merge <slice>`. It squash-merges only when all checks pass: no `high_risk` or `ui_paths` file, a review on Pi (not the Claude fallback), green CI (or a green local test run when the repo has no CI), no open H/M findings, no conflict. A PR that is behind main is rebased first (tested and pushed); when the repo has CI, `hive merge` then stops with exit 4 and the queen runs it again once CI is green. You get one line: `Merged S4 (#12): … Undo: hive revert S4`. If a check fails, the slice goes to step 7.
 7. **Full lane:** you test on the preview and reply in the queen's tab: `<slice> ok`, or `<slice> bug: <what you saw>`. A bug goes back to a worker (`hive bug`), the guard checks the fix on the preview, updates the PR and you get a new report. After ok, you merge on GitHub.
-8. The watcher (or you: "merged S3") tells the queen, which runs `hive cleanup` and starts what waited for it, from fresh main. The watcher also rebases every other open slice on the new main, runs the tests and pushes; a conflict or red tests start that slice's guard (`hive done --rebased`). After each round the queen gives you a summary of 8 lines or fewer and clears the board.
+8. The watcher (or you: "merged S3") tells the queen, which runs `hive cleanup` and starts what waited for it, from fresh main. The watcher also rebases the next PR to merge on the new main, runs the tests and pushes; a conflict or red tests start that slice's guard (`hive done --rebased`). The next PR is the oldest ready one (pr-open or reviewed, no open question or bug); `hive status` names it. The other open PRs are left alone until they are next, so their CI does not restart on every merge. After each round the queen gives you a summary of 8 lines or fewer and clears the board.
 
 Everything you read follows `prompts/writing.md` (short imperative sentences, based on ASD-STE100, with length limits: replies 7 lines, status 10, round summary 8, Review in short 5; Try it is never shortened). hive appends it to every role's prompt.
 
@@ -88,7 +88,7 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive queen --here          a queen resumed outside hive: send hive's messages to this tab
     hive inbox                 queen: messages missed while her tab was gone
     hive init                  write a .hive.toml template into this repo
-    hive status [--json]       slices, sessions, PRs, open questions, usage left
+    hive status [--json]       slices, sessions, PRs, open questions, usage left, next PR to merge
     hive spawn <slice> ...     start a worker (or --role guard); --files a,b, --fast | --full, --claude
     hive set <slice> k=v ...   plan or correct a slice's state
     hive ask "<question>"      worker/guard → you, through the queen (the queen gets the file path)
