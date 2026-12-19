@@ -8,12 +8,15 @@ go in ~/.hive/projects/<project>.toml, which wins over .hive.toml.
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -44,6 +47,7 @@ DEFAULTS = {
     "never": [],
     # Which coding agent runs a worker or guard: [agents.worker] / [agents.guard] with
     # cmd = "claude" | "pi", model, effort, and for pi: skills (dirs passed as --skill).
+    # needs_skills (any role, also [agents.queen]): skill names `hive doctor` checks are readable.
     "agents": {},
     # Older form of agents.<role>.effort: [effort] worker = "medium", guard = "high".
     "effort": {},
@@ -51,6 +55,7 @@ DEFAULTS = {
 
 AGENTS = ("claude", "pi")
 PI_EXTENSION = HIVE_ROOT / "pi" / "hive-guard.ts"
+CLAUDE_SKILLS = "~/.claude/skills"
 # The guard reviews on another model family than the worker. [agents.guard] cmd = "claude"
 # turns this off; a Pi section without model or effort takes them from here.
 DEFAULT_GUARD = {"cmd": "pi", "model": "google-ai-ultra/gemini-4-neon", "effort": "high"}
@@ -292,13 +297,13 @@ def prompt_file(pr: Project, role: str) -> Path:
 
 # ---------------------------------------------------------------- agents
 
-def role_cfg(pr: Project, role: str) -> dict:
+def role_cfg(cfg_all: dict, role: str) -> dict:
     """The [agents.<role>] settings. A guard runs in Pi unless its section says cmd = "claude";
     a Pi guard takes the keys it does not set (model, effort) from DEFAULT_GUARD."""
-    cfg = dict(pr.cfg["agents"].get(role) or {})
+    cfg = dict(cfg_all["agents"].get(role) or {})
     if role == "guard" and cfg.get("cmd", "pi") == "pi":
         default = dict(DEFAULT_GUARD)
-        if pr.cfg["effort"].get(role):
+        if cfg_all["effort"].get(role):
             default.pop("effort")  # the older [effort] section still sets it
         return {**default, **cfg}
     return cfg
@@ -308,7 +313,7 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     """The agent that runs `role`, and why Pi is not ready (None when it is).
     The caller decides: a guard waits for the founder (`--claude` runs it on Claude once);
     a worker falls back to Claude."""
-    cfg = role_cfg(pr, role)
+    cfg = role_cfg(pr.cfg, role)
     cmd = cfg.get("cmd", "claude")
     if cmd not in AGENTS:
         die(f"agents.{role}.cmd is {cmd!r}; use one of: {', '.join(AGENTS)}")
@@ -326,11 +331,18 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
     return {**cfg, "cmd": cmd}, None
 
 
+def skill_dirs(agent: dict) -> list[Path]:
+    """Where the agent reads skills: claude its own folder; pi the [agents.<role>] skills
+    folders, passed as --skill, which default to that same folder."""
+    dirs = agent.get("skills", [CLAUDE_SKILLS]) if agent["cmd"] == "pi" else [CLAUDE_SKILLS]
+    return [Path(d).expanduser() for d in dirs]
+
+
 def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> list[str]:
     """The command line that starts the role's session in its worktree."""
     prompt = prompt_file(pr, role)
     # Read from the config, not `agent`: a Pi role that fell back to Claude keeps its effort.
-    effort = role_cfg(pr, role).get("effort") or pr.cfg["effort"].get(role)
+    effort = role_cfg(pr.cfg, role).get("effort") or pr.cfg["effort"].get(role)
     if agent["cmd"] == "pi":
         prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
         model = agent["model"]
@@ -338,8 +350,7 @@ def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> lis
             model += f":{effort}"  # Pi's thinking level rides on the model: provider/id:high
         argv = ["pi", "--append-system-prompt", str(prompt), "--name", f"{role}-{sid}",
                 "--extension", str(PI_EXTENSION), "--model", model]
-        for d in agent.get("skills", ["~/.claude/skills"]):
-            p = Path(d).expanduser()
+        for p in skill_dirs(agent):
             if p.exists():
                 argv += ["--skill", str(p)]
         return argv + [first.replace("with /rev", "with the rev skill (/skill:rev)")]
@@ -1404,6 +1415,143 @@ def cmd_quota(args: list[str]) -> None:
     print("usage left: unknown" if left is None else f"usage left: {left}%")
 
 
+# ---------------------------------------------------------------- doctor
+
+def role_agents(cfg: dict) -> dict[str, dict]:
+    """The agent each role is launched with: the queen always in claude (cmd_queen),
+    workers and guards as [agents.<role>] says (role_cfg), so the guard defaults to pi."""
+    out = {"queen": {**(cfg["agents"].get("queen") or {}), "cmd": "claude"}}
+    for role in ("worker", "guard"):
+        rc = role_cfg(cfg, role)
+        out[role] = {**rc, "cmd": rc.get("cmd", "claude")}
+    return out
+
+
+def probe(argv: list[str], timeout: int, last: bool = False, **kw) -> tuple[bool, str]:
+    """Run a check command: did it exit 0, and its first (or last) output line or why it could not run."""
+    try:
+        res = run(argv, check=False, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, type(e).__name__
+    lines = (res.stdout or res.stderr or "").strip().splitlines()
+    return res.returncode == 0, (lines[-1 if last else 0] if lines else "no output")
+
+
+def doctor_version() -> tuple[str, str]:
+    """The install's git describe, and how far it is behind origin/main (skipped offline)."""
+    label = git("describe", "--tags", "--always", "--dirty", "--long", cwd=HIVE_ROOT, check=False)
+    if not label:
+        return "warn", f"version: {HIVE_ROOT} is not a git checkout"
+    fetched, _ = probe(["git", "fetch", "--quiet", "origin", "main"], 20, cwd=HIVE_ROOT,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    if not fetched:
+        return "warn", f"version {label}: could not reach origin, drift not checked"
+    behind = git("rev-list", "--count", "HEAD..origin/main", cwd=HIVE_ROOT, check=False) or "0"
+    if behind != "0":
+        return "warn", f"version {label}: {behind} commits behind origin/main (git -C {HIVE_ROOT} pull)"
+    return "ok", f"version {label}: up to date with origin/main"
+
+
+def doctor_project() -> tuple[Project | None, tuple[str, str] | None]:
+    """The project here, or None and the line that says why."""
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):  # die() text goes into the line instead
+            return Project.find(), None
+    except SystemExit:
+        why = err.getvalue().strip().removeprefix("hive: ") or "not found"
+        return None, ("warn", f"project: {why}; checking hive's default roles")
+    except tomllib.TOMLDecodeError as e:
+        return None, ("fail", f"project: .hive.toml does not parse ({e})")
+
+
+def doctor_clis(pr: Project | None, agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each CLI by absolute path on PATH, the way hive launches it (shell aliases never count),
+    with its version; for a pi role, whether its model is ready (agent_for)."""
+    checks = []
+    by_cli: dict[str, list[str]] = {}
+    for role, agent in agents.items():
+        by_cli.setdefault(agent["cmd"], []).append(role)
+    for cli, roles in by_cli.items():
+        path = shutil.which(cli)
+        if not path:
+            checks.append(("fail", f"cli {cli} ({', '.join(roles)}): not found on PATH (shell aliases don't count)"))
+            continue
+        ok, ver = probe([path, "--version"], 20)
+        checks.append(("ok" if ok else "warn", f"cli {cli} ({', '.join(roles)}): {path} {ver}"))
+    for role, agent in agents.items():
+        if agent["cmd"] == "pi" and pr and shutil.which("pi"):
+            _, not_ready = agent_for(pr, role)
+            if not_ready:
+                then = "waits for you" if role == "guard" else "falls back to claude"
+                checks.append(("warn", f"{role}: {not_ready}; the {role} {then}"))
+    return checks
+
+
+def doctor_skills(agents: dict[str, dict]) -> list[tuple[str, str]]:
+    """Each skill in [agents.<role>] needs_skills has a readable SKILL.md where the role's agent looks."""
+    checks = []
+    for role, agent in agents.items():
+        dirs = skill_dirs(agent)
+        for name in agent.get("needs_skills") or []:
+            found = next((f for f in (d / name / "SKILL.md" for d in dirs)
+                          if f.is_file() and os.access(f, os.R_OK)), None)
+            where = found or f"no readable SKILL.md in {', '.join(str(d) for d in dirs)}"
+            checks.append(("ok" if found else "fail", f"skill {name} ({role}, {agent['cmd']}): {where}"))
+    return checks
+
+
+def test_program(cmd: str, cwd: Path) -> str | None:
+    """The program a test command starts (after VAR=value prefixes) when bash cannot find it
+    there as a file, builtin or program on PATH; None when it resolves or the command is too
+    shell-shaped to tell (subshells, quoting shlex cannot read)."""
+    try:
+        words = [w for w in shlex.split(cmd) if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)]
+    except ValueError:
+        return None
+    if not words or not re.fullmatch(r"[\w./+-]+", words[0]):
+        return None
+    ok, _ = probe(["bash", "-c", 'command -v -- "$1"', "_", words[0]], 10, cwd=cwd)
+    return None if ok else words[0]
+
+
+def doctor_checks() -> list[tuple[str, str]]:
+    checks = [doctor_version()]
+    pr, why = doctor_project()
+    if why:
+        checks.append(why)
+    agents = role_agents(pr.cfg if pr else DEFAULTS)
+    for role, agent in agents.items():
+        if agent["cmd"] not in AGENTS:
+            checks.append(("fail", f"agents.{role}.cmd is {agent['cmd']!r}; use one of: {', '.join(AGENTS)}"))
+    agents = {r: a for r, a in agents.items() if a["cmd"] in AGENTS}
+    checks += doctor_clis(pr, agents) + doctor_skills(agents)
+    gh_ok, gh_why = probe(["gh", "auth", "status"], 30, last=True)
+    checks.append(("ok", "gh auth: signed in") if gh_ok else
+                  ("fail", f"gh auth: not signed in ({gh_why}); run gh auth login"))
+    if pr:
+        test = pr.cfg["commands"].get("test")
+        if not test:
+            checks.append(("fail", "test command: [commands] test is empty in .hive.toml"))
+        elif missing := test_program(test, pr.main):
+            checks.append(("fail", f"test command: {test} ({missing} not found)"))
+        else:
+            checks.append(("ok", f"test command: {test}"))
+    return checks
+
+
+COLOURS = {"ok": "32", "warn": "33", "fail": "31"}
+
+
+def cmd_doctor(args: list[str]) -> None:
+    checks = doctor_checks()
+    tty = sys.stdout.isatty()
+    for status, text in checks:
+        word = f"\033[{COLOURS[status]}m{status:<4}\033[0m" if tty else f"{status:<4}"
+        print(f"{word} {text}")
+    sys.exit(1 if any(s == "fail" for s, _ in checks) else 0)
+
+
 # ---------------------------------------------------------------- hooks
 
 GENERIC_NEVER = [
@@ -1687,6 +1835,7 @@ HELP = """hive: queen + workers + guard on Herdr
   hive cleanup <slice>       after merge: stop its stack, remove worktree and branch
   hive quota                 Claude usage left (%)
   hive config                the merged settings and the files they come from
+  hive doctor                check this machine: hive version, role CLIs, skills, gh, test command
 """
 
 
@@ -1707,7 +1856,7 @@ def main() -> None:
         "answer": cmd_answer, "done": cmd_done, "status": cmd_status, "report": cmd_report,
         "watch": cmd_watch, "cleanup": cmd_cleanup, "quota": cmd_quota, "config": cmd_config,
         "preview": cmd_preview, "screens": cmd_screens, "bug": cmd_bug, "inbox": cmd_inbox,
-        "board": cmd_board, "merge": cmd_merge, "revert": cmd_revert,
+        "board": cmd_board, "merge": cmd_merge, "revert": cmd_revert, "doctor": cmd_doctor,
     }
     if cmd in ("help", "-h", "--help"):
         print(HELP)

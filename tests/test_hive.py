@@ -74,9 +74,9 @@ class HiveCase(unittest.TestCase):
         sh("git add .hive.toml README && git commit -qm init && git remote add origin "
            f"{self.origin} && git push -q origin main", self.main, self.env)
 
-    def hive(self, *args, env=None, stdin=None, cwd=None):
+    def hive(self, *args, env=None, stdin=None, cwd=None, exe=HIVE):
         e = dict(self.env, **(env or {}))
-        return subprocess.run([str(HIVE), *args], cwd=cwd or self.main, env=e, text=True,
+        return subprocess.run([str(exe), *args], cwd=cwd or self.main, env=e, text=True,
                               capture_output=True, input="" if stdin is None else stdin)  # never wait on stdin
 
     def state(self, sid):
@@ -691,6 +691,228 @@ class AgentChoice(HiveCase):
         line = self.run_line()
         self.assertIn("exec claude", line)
         self.assertIn("--effort high", line)
+
+
+class Doctor(HiveCase):
+    """`hive doctor`: one ok/warn/fail line per check, non-zero exit when any check fails.
+    Runs a copy of hive installed from its own throwaway git repo, so the version check
+    never touches the real install or the network."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_home = self.tmp / "home"
+        self.fake_home.mkdir()
+        # the install: a git repo holding bin/hive, with a bare origin of its own
+        self.src_origin = self.tmp / "hive-origin.git"
+        self.src = self.tmp / "hive-src"
+        sh(["git", "init", "-q", "--bare", "-b", "main", str(self.src_origin)], self.tmp)
+        sh(["git", "init", "-q", "-b", "main", str(self.src)], self.tmp)
+        (self.src / "bin").mkdir()
+        shutil.copy2(HIVE, self.src / "bin" / "hive")
+        sh(f"git add bin/hive && git commit -qm v1 && git tag v1.0 && git remote add origin {self.src_origin} "
+           "&& git push -q origin main --tags", self.src, self.env)
+        self.cli("claude", "2.1.0 (Claude Code)")
+        self.cli("gh", "gh version 2.80.0")
+        self.cli("pi", "pi 0.30")
+        self.skill(".claude/skills", "hive")
+
+    def cli(self, name, version, where=None):
+        d = where or self.bin
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / name
+        body = f'case "$1" in --version) echo "{version}" ;; auth) exit 0 ;; esac\n'
+        f.write_text("#!/bin/sh\n" + body)
+        f.chmod(0o755)
+
+    def skill(self, folder, name):
+        d = self.fake_home / folder / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+
+    def roles(self, text):
+        (self.main / ".hive.toml").write_text(self.TOML + textwrap.dedent(text))
+
+    def doctor(self):
+        # keep the machine's real agent CLIs out of sight: only the stubs in self.bin count
+        path = [d for d in self.env["PATH"].split(os.pathsep) if d == str(self.bin)
+                or not any((Path(d) / c).exists() for c in ("claude", "pi"))]
+        return self.hive("doctor", exe=self.src / "bin" / "hive",
+                         env={"HOME": str(self.fake_home), "PATH": os.pathsep.join(path)})
+
+    def line(self, out, needle):
+        hits = [l for l in out.splitlines() if needle in l]
+        self.assertTrue(hits, f"no line with {needle!r} in:\n{out}")
+        return hits[0]
+
+    def test_all_green_exits_zero(self):
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for l in r.stdout.strip().splitlines():
+            self.assertRegex(l, r"^(ok|warn|fail) ")
+        self.assertNotIn("fail ", r.stdout)
+        self.assertTrue(self.line(r.stdout, "gh auth").startswith("ok "))
+        self.assertTrue(self.line(r.stdout, "test command").startswith("ok "))
+
+    def test_version_is_the_installs_git_describe(self):
+        r = self.doctor()
+        head = sh(["git", "rev-parse", "--short", "HEAD"], self.src).stdout.strip()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn("v1.0", l)
+        self.assertIn(head, l)
+
+    def test_version_warns_when_behind_main(self):
+        other = self.tmp / "hive-other"
+        sh(["git", "clone", "-q", str(self.src_origin), str(other)], self.tmp, self.env)
+        sh("git commit -q --allow-empty -m v2 && git commit -q --allow-empty -m v3 && git push -q origin main",
+           other, self.env)
+        r = self.doctor()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("2 commits behind", l)
+        self.assertEqual(r.returncode, 0, r.stdout)  # behind is a warning, not a failure
+
+    def test_version_offline_is_skipped_not_failed(self):
+        sh(["git", "remote", "set-url", "origin", str(self.tmp / "gone.git")], self.src)
+        r = self.doctor()
+        l = self.line(r.stdout, "version")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("v1.0", l)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_default_role_clis_by_absolute_path_with_version(self):
+        # hive runs the queen and workers in claude and the guard in pi unless [agents] says otherwise
+        r = self.doctor()
+        l = self.line(r.stdout, "cli claude")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn(str(self.bin / "claude"), l)
+        self.assertIn("2.1.0", l)
+        self.assertIn("queen", l)
+        self.assertIn("worker", l)
+        l = self.line(r.stdout, "cli pi")
+        self.assertTrue(l.startswith("ok "), l)
+        self.assertIn("guard", l)
+        self.assertIn("pi 0.30", l)
+
+    def test_role_clis_come_from_agents_config(self):
+        self.roles("""
+            [agents.worker]
+            cmd = "pi"
+            model = "prov/m"
+            [agents.guard]
+            cmd = "claude"
+        """)
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("guard", self.line(r.stdout, "cli claude"))
+        self.assertIn("worker", self.line(r.stdout, "cli pi"))
+
+    def test_cli_off_path_does_not_count(self):
+        # hive starts CLIs through PATH, so one that only sits in ~/.local/node/bin cannot run
+        (self.bin / "pi").rename(self.tmp / "pi.off")
+        self.cli("pi", "pi 0.31", where=self.fake_home / ".local/node/bin")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "cli pi").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_missing_cli_is_red_and_exits_non_zero(self):
+        (self.bin / "pi").rename(self.tmp / "pi.off")
+        r = self.doctor()
+        l = self.line(r.stdout, "cli pi")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("guard", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_unknown_agent_cmd_fails_and_is_never_run(self):
+        self.roles("""
+            [agents.worker]
+            cmd = "./evil"
+        """)
+        (self.main / "evil").write_text(f"#!/bin/sh\ntouch {self.tmp / 'ran'}\n")
+        (self.main / "evil").chmod(0o755)
+        r = self.doctor()
+        l = self.line(r.stdout, "agents.worker.cmd")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertFalse((self.tmp / "ran").exists())
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_pi_not_ready_warns(self):
+        (self.bin / "pi").write_text('#!/bin/sh\ncase "$1" in --version) echo pi 0.30 ;; '
+                                     'auth) echo "no key for model" >&2; exit 1 ;; esac\n')
+        r = self.doctor()
+        l = self.line(r.stdout, "guard: pi")
+        self.assertTrue(l.startswith("warn "), l)
+        self.assertIn("no key for model", l)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_skills_are_checked_in_each_clis_folders(self):
+        self.roles("""
+            [agents.queen]
+            needs_skills = ["hive"]
+            [agents.guard]
+            skills = ["~/pi-skills"]
+            needs_skills = ["rev"]
+        """)
+        self.skill("pi-skills", "rev")
+        r = self.doctor()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.line(r.stdout, "skill hive").startswith("ok "))
+        self.assertIn(str(self.fake_home / "pi-skills/rev/SKILL.md"), self.line(r.stdout, "skill rev"))
+
+    def test_a_skill_in_another_clis_folder_does_not_count(self):
+        self.roles("""
+            [agents.guard]
+            skills = ["~/pi-skills"]
+            needs_skills = ["hive"]
+        """)
+        r = self.doctor()  # hive is only in ~/.claude/skills, which this pi guard does not read
+        l = self.line(r.stdout, "skill hive")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("guard", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_unreadable_skill_fails(self):
+        self.roles("""
+            [agents.queen]
+            needs_skills = ["locked"]
+        """)
+        self.skill(".claude/skills", "locked")
+        f = self.fake_home / ".claude/skills/locked/SKILL.md"
+        f.chmod(0)
+        self.addCleanup(f.chmod, 0o644)
+        if os.access(f, os.R_OK):
+            self.skipTest("running as root: chmod cannot hide a file")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "skill locked").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_gh_not_signed_in_fails(self):
+        (self.bin / "gh").write_text("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "gh auth").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_missing_test_command_fails(self):
+        (self.main / ".hive.toml").write_text(self.TOML.replace('test = "test ! -e RED"', 'test = ""'))
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "test command").startswith("fail "))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_test_command_whose_program_is_missing_fails(self):
+        (self.main / ".hive.toml").write_text(
+            self.TOML.replace('test = "test ! -e RED"', 'test = "CI=1 hivenosuchtool check"'))
+        r = self.doctor()
+        l = self.line(r.stdout, "test command")
+        self.assertTrue(l.startswith("fail "), l)
+        self.assertIn("hivenosuchtool", l)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_broken_hive_toml_fails_without_traceback(self):
+        (self.main / ".hive.toml").write_text("[project\n")
+        r = self.doctor()
+        self.assertTrue(self.line(r.stdout, "project").startswith("fail "), r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
