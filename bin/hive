@@ -587,13 +587,16 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
     wt = Path(st.get("worktree") or "/nonexistent")
     if not wt.exists():
         die(f"{sid} has no worktree ({st.get('worktree')}); hive pushes from the slice's worktree")
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
-        die("there are uncommitted changes: commit them (git add <paths>; " + EMPTY_COMMIT + "), then run `hive done` again")
+    dirty = git("status", "--porcelain", cwd=wt, check=False)
+    if dirty:  # untracked files too: the tests would see them, the pushed branch would not
+        die(f"there are uncommitted changes or untracked files:\n{dirty}\ncommit them (git add <paths>; "
+            f"{EMPTY_COMMIT}), add them to .gitignore or remove them, then run `hive done` again")
     base = f"origin/{st.get('base', pr.base)}"
     if git("rev-list", "--count", f"{base}..HEAD", cwd=wt, check=False) in ("", "0"):
         die(f"nothing is committed on {st['branch']} beyond {base}; commit your work, then run `hive done` again")
+    sha, fp = git("rev-parse", "HEAD", cwd=wt), fingerprint(wt)
     test = pr.cfg["commands"].get("test")
-    if test and st.get("green_fp") == fingerprint(wt):
+    if test and st.get("green_fp") == fp:
         print(f"`{test}` was green on exactly this state already")
     elif test:
         code, out, took = run_tests(pr, sid, st, wt)
@@ -604,13 +607,18 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
             tail = "\n".join(out.strip().splitlines()[-60:])
             die(f"`{test}` is red (exit {code}); {sid} is not done. Fix it, then run `hive done` again "
                 f"(`hive ask` if you are stuck). Full log: {pr.slice_dir(sid) / 'test.log'}\n\n{tail}")
-        st.update({"green_fp": fingerprint(wt), "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
+        if fingerprint(wt) != fp:
+            die("the worktree changed while the tests ran; commit what changed (or remove it), "
+                "then run `hive done` again")
+        st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
         pr.save(sid, st)
     else:
         print("note: the project has no [commands] test, so hive pushes without a test run")
-    res = hive_push(wt, f"HEAD:refs/heads/{st['branch']}")
+    res = hive_push(wt, f"{sha}:refs/heads/{st['branch']}")
     if res.returncode != 0:
         die(f"hive could not push {st['branch']}: {(res.stderr or res.stdout).strip()}")
+    st["pushed_sha"] = sha  # hive merge only merges this commit
+    pr.save(sid, st)
     return st
 
 
@@ -657,7 +665,7 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
     wt = Path(st.get("worktree", ""))
     if not wt.exists():
         return "no-worktree"
-    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
+    if git("status", "--porcelain", cwd=wt, check=False):
         return "dirty"
     base = st.get("base", pr.base)
     run(["git", "fetch", "-q", "origin", base], cwd=wt, check=False)
@@ -667,10 +675,15 @@ def rebase_one(pr: Project, sid: str, st: dict) -> str:
         return "conflict"
     if git("rev-parse", "HEAD", cwd=wt) == before:
         return "current"
+    sha = git("rev-parse", "HEAD", cwd=wt)
     if pr.cfg["commands"].get("test") and run_tests(pr, sid, st, wt)[0] != 0:
         return "red"
-    res = hive_push(wt, f"HEAD:refs/heads/{st['branch']}")
-    return "clean" if res.returncode == 0 else "push-failed"
+    if hive_push(wt, f"{sha}:refs/heads/{st['branch']}").returncode != 0:
+        return "push-failed"
+    st = pr.load(sid)
+    st["pushed_sha"] = sha
+    pr.save(sid, st)
+    return "clean"
 
 
 REBASE_NOTE = {"conflict": "the rebase on main conflicts", "red": "the tests fail after the rebase on main",
@@ -725,6 +738,8 @@ def fast_lane_problems(pr: Project, st: dict, info: dict) -> list[str]:
         p.append("the PR is not open and ready")
     if info.get("mergeable") == "CONFLICTING":
         p.append("the PR has merge conflicts")
+    if not st.get("pushed_sha") or info.get("headRefOid") != st["pushed_sha"]:
+        p.append("the PR head is not the commit hive tested and pushed")
     files = [f["path"] for f in info.get("files", [])]
     for key, label in (("high_risk", "high-risk"), ("ui_paths", "UI")):
         hit = matches(files, pr.cfg["review"][key])
@@ -1155,8 +1170,10 @@ def cmd_answer(args: list[str]) -> None:
 
 
 def cmd_done(args: list[str]) -> None:
-    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False,
+    o, extra = parse_opts(args, {"summary": True, "report": True, "red": False,
                              "open-hm": True, "rebased": False, "title": True})
+    if extra:  # hive opens the slice's own PR, so there is no --pr to point it elsewhere
+        die(f"unknown argument(s) for hive done: {' '.join(extra)}")
     pr = Project.find()
     sid, st = current_slice(pr)
     sd = pr.slice_dir(sid)
@@ -1194,9 +1211,6 @@ def cmd_done(args: list[str]) -> None:
             die(f"no such file: {f}")
     pr_text_ok(*texts)
     st = gate(pr, sid, st)
-    if "pr" in o:
-        m = re.search(r"(\d+)$", o["pr"].rstrip("/"))
-        st["pr"] = int(m.group(1)) if m else o["pr"]
     # the worker opens the PR with its summary; the guard puts the full report in its body
     st = open_or_update_pr(pr, sid, st, o["report"] if guard else o["summary"], edit=guard, title=o.get("title"))
     (sd / "summary.md").write_text(Path(o["summary"]).read_text())
@@ -1709,7 +1723,7 @@ GENERIC_NEVER = [
     (r"\bgit\s+merge(\s|$)", "rebase onto origin/main instead of merging; merging to main is the founder's job"),
     (r"\bHIVE_PUSH\b", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
     (r"--no-verify\b|\bgit\s+(-C\s+\S+\s+)?commit\b[^\n;&|]*\s-n\b", "the git hooks stay on (no --no-verify)"),
-    (r"\bcore\.hooksPath\b", "the git hooks stay as hive installed them"),
+    (r"(?i)\bcore\.hookspath\b|\bGIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)", "the git hooks stay as hive installed them"),
 ]
 
 
