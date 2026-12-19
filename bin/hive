@@ -545,7 +545,8 @@ def hive_push(cwd: Path, refspec: str, lease: bool = True) -> subprocess.Complet
 # commit-msg and pre-push in every slice worktree; the other hooks hand over to the project's own
 GIT_HOOK_NAMES = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
                   "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
-                  "post-merge", "pre-push", "post-rewrite", "post-index-change"]
+                  "post-merge", "pre-push", "post-rewrite", "post-index-change", "reference-transaction",
+                  "push-to-checkout", "pre-auto-gc", "sendemail-validate"]
 PRE_PUSH = ('[ "$HIVE_PUSH" = 1 ] || { echo "hive: workers and guards do not push; commit, then '
             '\\`hive done\\` tests the branch and hive pushes it" >&2; exit 1; }\n')
 
@@ -623,7 +624,7 @@ def gate(pr: Project, sid: str, st: dict) -> dict:
     return st
 
 
-def pr_text_ok(*files: str) -> None:
+def refuse_ai_signature(*files: str) -> None:
     for f in files:
         if AI_CREDIT.search(Path(f).read_text(errors="replace")):
             die(f'remove the AI signature ("Generated with …", "Co-Authored-By: <AI>", 🤖) from {f}, then run `hive done` again')
@@ -1210,7 +1211,7 @@ def cmd_done(args: list[str]) -> None:
     for f in texts:
         if not Path(f).is_file():
             die(f"no such file: {f}")
-    pr_text_ok(*texts)
+    refuse_ai_signature(*texts)
     st = gate(pr, sid, st)
     # the worker opens the PR with its summary; the guard puts the full report in its body
     st = open_or_update_pr(pr, sid, st, o["report"] if guard else o["summary"], edit=guard, title=o.get("title"))
@@ -1722,7 +1723,7 @@ GENERIC_NEVER = [
     (r"\bprettier\b", "no prettier"),
     (r"\bgit\s+(reset\s+--hard\s+origin/main|checkout\s+main\b|switch\s+main\b)", "stay on your own branch"),
     (r"\bgit\s+merge(\s|$)", "rebase onto origin/main instead of merging; merging to main is the founder's job"),
-    (r"\bHIVE_PUSH\b", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
+    (r"\bHIVE_PUSH\s*=", "only hive pushes: commit, then `hive done` tests and pushes the branch"),
     (r"--no-verify\b|\bgit\s+(-C\s+\S+\s+)?commit\b[^\n;&|]*\s-n\b", "the git hooks stay on (no --no-verify)"),
     (r"(?i)\bcore\.hookspath\b|\bGIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)", "the git hooks stay as hive installed them"),
 ]
@@ -1968,7 +1969,7 @@ HELP = """hive: queen + workers + guard on Herdr
   hive board [--all]         the board lines for this slice (decisions, overlapping files)
   hive board decision|touches|blocked "<text>" [--slice S] [--files a,b]   post a line
   hive board clear           queen: empty the board at the end of a round
-  hive done --summary F      worker: tests, pushes the branch, opens the PR (or --red: gave up)
+  hive done --summary F [--title T]   worker: tests, pushes the branch, opens the PR (or --red: gave up)
   hive done --summary F --report F --open-hm N   guard: tests, pushes, puts the report in the PR body
   hive done --rebased        guard: fixed a rebase after another slice merged (tests, pushes)
   hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks

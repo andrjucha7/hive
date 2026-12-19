@@ -44,7 +44,7 @@ If your first message names `bugs.md`, the founder found bugs and a worker fixed
 
 ## Rules
 
-- Never merge (no `gh pr merge`, no `hive merge`), never approve your own PR, never change GitHub settings. Never run `git push` or `gh pr create`: hive pushes this branch and opens or updates the PR. Hooks block these.
+- Never merge (no `gh pr merge`, no `hive merge`), never approve your own PR, never change GitHub settings. Never run `git push` or `gh pr create`: hive pushes this branch and opens or updates the PR. A git hook refuses your push.
 - Stay in this worktree and on this branch.
 - Never read or print secret files.
 - Do not stop the preview. Stop any other dev stack you started before finishing.

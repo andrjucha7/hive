@@ -49,7 +49,7 @@ One preview per open PR, on a fixed slot from `[[preview.slots]]` (name, URL, po
 
 ## Guard rails
 
-`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, `hive merge`/`hive revert` in workers and guards, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), `HIVE_PUSH`, `--no-verify` and `core.hooksPath` (ways around the git hooks), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, a commit with a message (commits use `--allow-empty-message -m ""`; the PR title and description say what changed), a PR or issue text or comment (also in its `-F`/`--body-file`) with an AI signature ("Generated with …", "Edited by …", "Co-Authored-By: <AI>", 🤖), plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
+`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, `hive merge`/`hive revert` in workers and guards, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), setting `HIVE_PUSH`, `--no-verify`, `core.hooksPath` and `GIT_CONFIG_*` (ways around the git hooks), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, a commit with a message (commits use `--allow-empty-message -m ""`; the PR title and description say what changed), a PR or issue text or comment (also in its `-F`/`--body-file`) with an AI signature ("Generated with …", "Edited by …", "Co-Authored-By: <AI>", 🤖), plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
 
 These Claude hooks are an extra layer. The gates live in hive and git, so they hold for every CLI (decision H-1): `hive done` runs the project's `[commands] test` itself and refuses while it is red; on green hive pushes the slice branch and opens the PR (worker) or puts the full report in its body (guard). `hive spawn` points each worktree, and only it, at hive's git hooks (`git config --worktree core.hooksPath`): `commit-msg` refuses a non-empty message and any AI signature line, `pre-push` refuses every push that hive's own push code (`HIVE_PUSH=1`) did not make. The project's own hooks still run after hive's.
 
@@ -94,7 +94,7 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive ask "<question>"      worker/guard → you, through the queen (the queen gets the file path)
     hive answer <slice> "<a>"  queen → the slice's session
     hive board [--all]         this slice's board lines; `hive board decision "<ID> …"`; `hive board clear`
-    hive done --summary F      worker finished (or --red: gave up)
+    hive done --summary F [--title T]   worker finished: hive tests, pushes, opens the PR (title: the brief's first line unless --title; or --red: gave up)
     hive done --summary F --report F --open-hm N   guard: short report, full PR body, open H/M findings
     hive done --rebased        guard: fixed a rebase after another slice merged
     hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks

@@ -26,7 +26,8 @@ flowchart TD
 
 | Gate | Enforced by | What it stops |
 |---|---|---|
-| Tests must pass | Stop hook on every worker and guard | A slice finishing red (after `max_red_stops` tries it may stop and the queen reports it) |
+| Tests must pass | `hive done` runs `[commands] test` itself and refuses while it is red (decision H-1); the Claude stop hook is an extra layer | A slice finishing red, or pushed with untracked files the tests saw (after `max_red_stops` red stops it may stop and the queen reports it) |
+| Hive pushes, agents commit | `hive done` pushes the tested commit and opens or updates the PR; per-worktree git hooks: `commit-msg` (empty message, no AI signature), `pre-push` (only hive's own pushes) | Commit messages, AI signatures, pushes by an agent; `hive merge` only merges the commit hive tested and pushed |
 | No merge, no stray pushes | `hive hook pretool` on every Bash call | `gh pr merge`, `hive merge` in workers and guards, pushes to any branch but the slice's own, repo/secret/ruleset changes, `git add -A`, force pushes |
 | Secret files | `secret_paths` denied to the Read tool, `[[never]]` regexes | Any session reading or copying credentials |
 | Human sign-off | The queen's report before every full-lane merge | UI, high-risk or product changes that nobody tried on a preview |

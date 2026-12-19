@@ -287,5 +287,8 @@ class GatesPreTool(HiveCase):
             self.assertEqual(self.check(cmd).returncode, 2, cmd)
 
 
+    def test_reading_about_the_hooks_is_allowed(self):
+        self.assertEqual(self.check("grep -n HIVE_PUSH bin/hive").returncode, 0)
+
 if __name__ == "__main__":
     unittest.main()
